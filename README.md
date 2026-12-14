@@ -7,7 +7,7 @@ Generate Minecraft banner shelf schematics from an image
 ## Installation
 Requires Python 3.11 or newer
 ```sh
-pipx install git+https://github.com/m-cro/i2bs
+pipx install i2bs
 ```
 Uses banner and shelf textures from your own Minecraft Java Edition install automatically.
 Use `--assets path/to/client.jar` or set `I2BS_JAR` to point it at a specific client jar. 
