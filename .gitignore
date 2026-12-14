@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.DS_Store
+.venv*/
+.idea/
+.vscode/
+*.swp
+# local outputs in the repo root (demo assets in subfolders stay tracked)
+/*.schem
+/*.litematic
+/*.nbt
+/*.preview.png
+docs/demo/build/

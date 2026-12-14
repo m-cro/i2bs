@@ -1,0 +1,980 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>i2bs</title>
+<meta name="description" content="Turn any image into Minecraft pixel art built from shelves full of banners. Exports .litematic, .schem and .nbt.">
+<meta name="color-scheme" content="dark">
+<link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+<style>
+  @font-face {
+    font-family: "Monocraft";
+    src: url("{{ url_for('static', filename='fonts/Monocraft.ttf') }}") format("truetype");
+    font-weight: 400; font-display: swap;
+  }
+  @font-face {
+    font-family: "Monocraft";
+    src: url("{{ url_for('static', filename='fonts/Monocraft-Bold.ttf') }}") format("truetype");
+    font-weight: 700; font-display: swap;
+  }
+  @font-face {
+    font-family: "Hanken Grotesk";
+    src: url("{{ url_for('static', filename='fonts/HankenGrotesk.woff2') }}") format("woff2");
+    font-weight: 400 700; font-display: swap;
+  }
+
+  :root {
+    /* workshop bench: warm near-black, copper accent, verdigris secondary */
+    --bg: #14110f; --bg-lines: #1b1713;
+    --panel: #1d1916; --panel-2: #231e1b; --slot: #2a2420;
+    --border: #3b322c; --border-hi: #5a4a3f;
+    --edge-hi: rgba(255, 238, 220, 0.07); --edge-lo: rgba(0, 0, 0, 0.5);
+    --text: #efe6dc; --muted: #a89a8d; --muted-2: #6f6359;
+    --copper: #d98a5b; --copper-bright: #f2a676; --copper-deep: #8a4f2c; --copper-ink: #1c0f07;
+    --verdigris: #5fb59a; --verdigris-bg: #16261f; --verdigris-ink: #bfe8da;
+    --danger: #e0614f; --danger-bg: #2f1a17; --danger-ink: #f5bdb4;
+    --warn: #e0b04f; --warn-bg: #2f2616; --warn-ink: #f3dba8;
+    --font-pixel: "Monocraft", ui-monospace, monospace;
+    --font-ui: "Hanken Grotesk", ui-sans-serif, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text); font-family: var(--font-ui); font-size: 15px; line-height: 1.45;
+    background-color: var(--bg);
+    /* shelf lattice: a faint plank line every 3 slots, slot dividers between */
+    background-image:
+      linear-gradient(var(--bg-lines) 2px, transparent 2px),
+      linear-gradient(90deg, var(--bg-lines) 1px, transparent 1px);
+    background-size: 72px 72px, 24px 24px;
+    background-position: -1px -1px;
+  }
+  body::before { /* soft copper glow behind the header */
+    content: ""; position: fixed; inset: 0 0 auto 0; height: 380px; pointer-events: none; z-index: 0;
+    background: radial-gradient(60% 100% at 50% 0%, rgba(217, 138, 91, 0.13), transparent 70%);
+  }
+  a { color: var(--copper-bright); }
+  :focus-visible { outline: 2px solid var(--copper-bright); outline-offset: 2px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .hidden { display: none !important; }
+
+  /* ---------- header ---------- */
+  header.top {
+    position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 1.4rem 1.25rem 0.4rem;
+    display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 0.85rem; text-decoration: none; color: inherit; }
+  .brand svg { width: 40px; height: 40px; image-rendering: pixelated; flex-shrink: 0; }
+  .wordmark { font-family: var(--font-pixel); font-weight: 700; font-size: 1.7rem; line-height: 1; letter-spacing: 0.01em; }
+  .wordmark b { color: var(--copper); font-weight: 700; }
+  .tagline { color: var(--muted); font-size: 0.86rem; margin-top: 0.3rem; }
+  .brand-text { display: flex; flex-direction: column; }
+  .header-spacer { flex: 1; }
+  .jar-pill {
+    display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.75rem; font-size: 0.78rem;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    box-shadow: inset 0 1px 0 var(--edge-hi);
+  }
+  .jar-pill i { width: 8px; height: 8px; background: var(--muted-2); flex-shrink: 0; }
+  .jar-pill.ok i { background: var(--verdigris); box-shadow: 0 0 8px var(--verdigris); }
+  .jar-pill.missing { color: var(--warn-ink); border-color: #5c4a22; background: var(--warn-bg); }
+  .jar-pill.missing i { background: var(--warn); }
+
+  main { position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+
+  /* ---------- layout ---------- */
+  .layout {
+    display: grid; gap: 1rem; align-items: start;
+    grid-template-columns: 330px minmax(0, 1fr) 320px;
+    grid-template-rows: auto auto auto 1fr; /* trailing 1fr soaks up the tall columns so left panels stay tight */
+    grid-template-areas:
+      "image    preview settings"
+      "mode     preview settings"
+      "generate preview settings"
+      ".        preview settings";
+  }
+  #uploadPanel { grid-area: image; }
+  #modePanel { grid-area: mode; }
+  #generatePanel { grid-area: generate; }
+  #previewPanel { grid-area: preview; position: sticky; top: 1rem; }
+  #settingsPanel { grid-area: settings; }
+  @media (max-width: 1150px) {
+    .layout {
+      grid-template-columns: 330px minmax(0, 1fr);
+      grid-template-rows: auto auto auto auto 1fr;
+      grid-template-areas: "image preview" "mode preview" "settings preview" "generate preview" ". preview";
+    }
+  }
+  @media (max-width: 880px) {
+    .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "image" "preview" "mode" "settings" "generate"; }
+    #previewPanel { position: static; }
+  }
+
+  /* ---------- panels ---------- */
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); padding: 1.1rem 1.2rem 1.2rem;
+    box-shadow: inset 0 1px 0 var(--edge-hi), 0 12px 28px -18px rgba(0, 0, 0, 0.8);
+    animation: rise 0.45s cubic-bezier(.2, .7, .2, 1) both;
+  }
+  .panel:nth-child(2) { animation-delay: 0.05s; } .panel:nth-child(3) { animation-delay: 0.1s; }
+  .panel:nth-child(4) { animation-delay: 0.15s; } .panel:nth-child(5) { animation-delay: 0.2s; }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  .panel-title {
+    font-family: var(--font-pixel); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted); margin: 0 0 0.9rem; display: flex; align-items: center; gap: 0.6rem;
+  }
+  .panel-title::before { content: ""; width: 8px; height: 8px; background: var(--copper); flex-shrink: 0; }
+  .panel-title .spacer { flex: 1; }
+
+  /* ---------- upload ---------- */
+  .dropzone {
+    border: 2px dashed var(--border-hi); padding: 1.6rem 1rem; text-align: center; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 0.35rem; background: var(--panel-2);
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .dropzone svg { color: var(--copper); opacity: 0.8; margin-bottom: 0.25rem; }
+  .dz-title { font-weight: 600; }
+  .dz-sub { font-size: 0.8rem; color: var(--muted); }
+  .dropzone:hover, .dropzone.drag { border-color: var(--copper); background: rgba(217, 138, 91, 0.08); }
+  .dropzone input { display: none; }
+  .upload-summary { display: flex; align-items: center; gap: 0.8rem; }
+  .upload-summary img { width: 56px; height: 56px; object-fit: cover; border: 1px solid var(--border-hi); flex-shrink: 0; }
+  .upload-summary .meta { font-size: 0.82rem; color: var(--muted); min-width: 0; }
+  .upload-summary .meta strong { color: var(--text); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+
+  /* ---------- buttons (pixel-bevel) ---------- */
+  button { font-family: var(--font-ui); border: none; cursor: pointer; font-weight: 600; color: inherit; }
+  button.primary {
+    width: 100%; padding: 0.8rem 1.2rem; font-size: 1rem; background: var(--copper); color: var(--copper-ink);
+    box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.28), inset -2px -2px 0 rgba(0, 0, 0, 0.3);
+    transition: background 0.1s, transform 0.05s;
+  }
+  button.primary:hover:not(:disabled) { background: var(--copper-bright); }
+  button.primary:active:not(:disabled) {
+    transform: translateY(1px);
+    box-shadow: inset -2px -2px 0 rgba(255, 255, 255, 0.2), inset 2px 2px 0 rgba(0, 0, 0, 0.3);
+  }
+  button.primary:disabled {
+    background: #3a322d; color: var(--muted-2); cursor: not-allowed;
+    box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.04), inset -2px -2px 0 rgba(0, 0, 0, 0.3);
+  }
+  button.secondary {
+    background: var(--slot); padding: 0.4rem 0.85rem; font-size: 0.8rem; flex-shrink: 0;
+    box-shadow: inset 1px 1px 0 var(--edge-hi), inset -1px -1px 0 var(--edge-lo); border: 1px solid var(--border);
+  }
+  button.secondary:hover { color: var(--copper-bright); border-color: var(--border-hi); }
+  button.chip {
+    background: var(--verdigris-bg); color: var(--verdigris-ink); border: 1px solid #2f5f4f;
+    padding: 0.2rem 0.55rem; font-size: 0.74rem;
+  }
+  button.chip:hover { background: #1c3328; }
+
+  /* ---------- mode cards ---------- */
+  .mode-cards { display: flex; flex-direction: column; gap: 0.5rem; }
+  .mode-card {
+    display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0.7rem; cursor: pointer; position: relative;
+    background: var(--slot); border: 1px solid var(--border);
+    box-shadow: inset 1px 1px 0 var(--edge-hi), inset -1px -1px 0 var(--edge-lo);
+    transition: border-color 0.1s, background 0.1s;
+  }
+  .mode-card:hover { border-color: var(--border-hi); }
+  .mode-card:has(input:focus-visible) { outline: 2px solid var(--copper-bright); outline-offset: 2px; }
+  .mode-card.selected { border-color: var(--copper); background: #34261d; }
+  .mode-card.selected::after { content: ""; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 3px; background: var(--copper); }
+  .mode-card.disabled { opacity: 0.45; cursor: not-allowed; }
+  .mode-card input { position: absolute; opacity: 0; pointer-events: none; }
+  .mode-swatch { width: 46px; height: 28px; flex-shrink: 0; border: 1px solid rgba(0, 0, 0, 0.5); }
+  .mc-text { min-width: 0; }
+  .mc-title { font-size: 0.9rem; font-weight: 700; display: flex; align-items: center; gap: 0.45rem; }
+  .mc-desc { font-size: 0.76rem; color: var(--muted); line-height: 1.35; }
+  .badge {
+    font-family: var(--font-pixel); font-size: 0.55rem; font-weight: 400; text-transform: uppercase; letter-spacing: 0.03em;
+    padding: 0.12rem 0.35rem; background: var(--copper); color: var(--copper-ink);
+  }
+  .badge.lock { background: var(--warn-bg); color: var(--warn-ink); border: 1px solid #5c4a22; }
+
+  /* ---------- custom color picker ---------- */
+  .custom-colors { margin-top: 0.8rem; padding-top: 0.85rem; border-top: 1px solid var(--border); }
+  .cc-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.6rem; }
+  .cc-title { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; }
+  .cc-title output { color: var(--copper-bright); font-family: var(--font-mono); text-transform: none; letter-spacing: 0; margin-left: 0.3rem; }
+  .cc-presets { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+  .swatch-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  .dye { position: relative; display: block; cursor: pointer; }
+  .dye input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .dye span {
+    display: block; aspect-ratio: 1; border: 2px solid rgba(0, 0, 0, 0.55); opacity: 0.32; filter: saturate(0.6);
+    box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.2), inset -2px -2px 0 rgba(0, 0, 0, 0.3); transition: opacity 0.1s, transform 0.05s;
+  }
+  .dye:hover span { opacity: 0.65; }
+  .dye input:checked + span { opacity: 1; filter: none; outline: 2px solid var(--copper-bright); outline-offset: 1px; }
+  .dye input:focus-visible + span { outline: 2px solid #fff; outline-offset: 2px; }
+  .dye input:active + span { transform: translateY(1px); }
+  #customHint.warn, #woodHint.warn { color: var(--warn-ink); }
+  .wood-picker { margin-top: 0.7rem; }
+  .wood-grid { grid-template-columns: repeat(6, 1fr); }
+  .segmented { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--border); background: var(--slot); box-shadow: inset 1px 1px 0 var(--edge-lo); }
+  .segmented label { position: relative; cursor: pointer; margin: 0; }
+  .segmented input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .segmented span { display: block; text-align: center; padding: 0.45rem 0.4rem; font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+  .segmented label + label span { border-left: 1px solid var(--border); }
+  .segmented input:checked + span { background: #34261d; color: var(--copper-bright); box-shadow: inset 0 -2px 0 var(--copper); }
+  .segmented input:focus-visible + span { outline: 2px solid var(--copper-bright); outline-offset: -2px; }
+
+  /* ---------- form controls ---------- */
+  fieldset { border: none; padding: 0; margin: 0 0 1.15rem; min-width: 0; }
+  fieldset:last-child { margin-bottom: 0; }
+  fieldset + fieldset.divided, fieldset.divided { border-top: 1px solid var(--border); padding-top: 1rem; }
+  legend {
+    color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700;
+    margin-bottom: 0.5rem; padding: 0; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  }
+  legend output { color: var(--copper-bright); font-family: var(--font-mono); text-transform: none; letter-spacing: 0; font-size: 0.8rem; }
+  label.row { display: flex; align-items: center; gap: 0.6rem; margin: 0.35rem 0; cursor: pointer; font-weight: 500; }
+  input[type=checkbox] {
+    appearance: none; -webkit-appearance: none; width: 18px; height: 18px; flex-shrink: 0; margin: 0; cursor: pointer;
+    background: var(--slot); border: 1px solid var(--border-hi);
+    box-shadow: inset 1px 1px 0 var(--edge-lo); display: inline-grid; place-content: center;
+  }
+  input[type=checkbox]::after {
+    content: ""; width: 10px; height: 10px; background: var(--copper-ink);
+    clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%); transform: scale(0); transition: transform 0.08s;
+  }
+  input[type=checkbox]:checked { background: var(--copper); border-color: var(--copper-bright); }
+  input[type=checkbox]:checked::after { transform: scale(1); }
+  input[type=checkbox]:disabled { opacity: 0.4; cursor: not-allowed; }
+  label.row:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
+
+  select {
+    background: var(--slot); color: var(--text); border: 1px solid var(--border); border-radius: 0;
+    box-shadow: inset 1px 1px 0 var(--edge-hi), inset -1px -1px 0 var(--edge-lo);
+    padding: 0.5rem 0.6rem; font: inherit; width: 100%; cursor: pointer; text-transform: capitalize;
+  }
+  input[type=range] { appearance: none; -webkit-appearance: none; width: 100%; height: 22px; background: transparent; margin: 0; cursor: pointer; }
+  input[type=range]::-webkit-slider-runnable-track { height: 6px; background: #14100e; border: 1px solid var(--border); box-shadow: inset 0 1px 0 var(--edge-lo); }
+  input[type=range]::-moz-range-track { height: 6px; background: #14100e; border: 1px solid var(--border); }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 12px; height: 20px; margin-top: -8px; background: var(--copper); border: 1px solid var(--copper-ink);
+    box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.35), inset -1px -1px 0 rgba(0, 0, 0, 0.3);
+  }
+  input[type=range]::-moz-range-thumb { width: 10px; height: 18px; border-radius: 0; background: var(--copper); border: 1px solid var(--copper-ink); }
+  input[type=range]:hover::-webkit-slider-thumb { background: var(--copper-bright); }
+  input[type=range]:disabled { cursor: not-allowed; opacity: 0.4; }
+  .slider-row { display: flex; align-items: center; gap: 0.7rem; }
+  .slider-row + .slider-row { margin-top: 0.3rem; }
+  .slider-row .lbl { width: 4.2rem; flex-shrink: 0; font-size: 0.8rem; color: var(--muted); }
+  .slider-row .lbl b { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
+  .scale-labels { display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--muted-2); margin-top: 0.1rem; }
+  .hint { color: var(--muted); font-size: 0.78rem; margin: 0.3rem 0 0; line-height: 1.45; }
+  .hint.indent { margin-left: 1.65rem; margin-top: 0; }
+  .select-wrap { display: flex; align-items: center; gap: 0.5rem; }
+  .select-wrap .swatch { width: 28px; height: 28px; flex-shrink: 0; border: 1px solid rgba(0, 0, 0, 0.5); box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.18), inset -2px -2px 0 rgba(0, 0, 0, 0.25); }
+  .wood-suggest { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.55rem; font-size: 0.78rem; color: var(--muted); }
+
+  /* output formats */
+  .formats { display: flex; flex-direction: column; gap: 0.4rem; margin-bottom: 1rem; }
+  .fmt-card { display: flex; align-items: center; gap: 0.7rem; padding: 0.5rem 0.65rem; background: var(--slot); border: 1px solid var(--border); cursor: pointer; margin: 0; }
+  .fmt-card:hover { border-color: var(--border-hi); }
+  .fmt-card:has(input:checked) { border-color: #6b4730; background: #2f241c; }
+  .fmt-card .ext { font-family: var(--font-pixel); font-size: 0.78rem; }
+  .fmt-card .for { font-size: 0.74rem; color: var(--muted); margin-left: auto; text-align: right; }
+
+  /* ---------- alerts ---------- */
+  .error, .warning, .suggestion {
+    padding: 0.7rem 0.9rem; font-size: 0.84rem; margin-bottom: 0.9rem; line-height: 1.45; border-left: 3px solid;
+  }
+  .error { background: var(--danger-bg); border-color: var(--danger); color: var(--danger-ink); }
+  .warning { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-ink); }
+  .suggestion { background: var(--verdigris-bg); border-color: var(--verdigris); color: var(--verdigris-ink); }
+  #uploadError { margin: 0.5rem 0 0; }
+
+  /* ---------- preview ---------- */
+  .preview-empty { padding: 2.2rem 1rem 1.6rem; text-align: center; border: 2px dashed var(--border); background: var(--panel-2); }
+  .preview-empty h2 { margin: 0 0 0.35rem; font-size: 1.15rem; }
+  .preview-empty p { margin: 0 auto 1.4rem; color: var(--muted); max-width: 42ch; }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.7rem; margin: 0; padding: 0; list-style: none; text-align: left; }
+  .steps li { padding: 0.7rem; background: var(--slot); border: 1px solid var(--border); font-size: 0.8rem; color: var(--muted); }
+  .steps li b { display: block; color: var(--text); font-size: 0.86rem; margin-bottom: 0.15rem; }
+  .steps .n { font-family: var(--font-pixel); color: var(--copper); font-size: 0.7rem; display: block; margin-bottom: 0.35rem; }
+  @media (max-width: 560px) { .steps { grid-template-columns: 1fr; } }
+
+  .compare { display: grid; gap: 1rem; }
+  .compare-label {
+    font-family: var(--font-pixel); font-size: 0.64rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em;
+    margin-bottom: 0.45rem; display: flex; justify-content: space-between; align-items: center; min-height: 22px;
+  }
+  .img-wrap { background: #0e0c0a; padding: 0.55rem; overflow-x: auto; border: 1px solid var(--border); }
+  .img-wrap img { display: block; image-rendering: pixelated; max-width: 100%; margin: 0 auto; }
+  #previewImg { transition: opacity 0.15s; }
+  #previewImg.stale { opacity: 0.55; }
+  .img-wrap.original { display: inline-block; max-width: 100%; }
+  .img-wrap.original img { image-rendering: auto; max-height: 190px; max-width: 100%; width: auto; }
+  #cropWindow { position: absolute; border: 1px solid var(--copper-bright); box-shadow: 0 0 0 9999px rgba(8, 5, 3, 0.62); cursor: move; touch-action: none; }
+  #cropWindow i { position: absolute; width: 10px; height: 10px; background: var(--copper-bright); border: 1px solid #000; }
+  #cropWindow i[data-h=nw] { left: -5px; top: -5px; cursor: nwse-resize; }
+  #cropWindow i[data-h=n]  { left: calc(50% - 5px); top: -5px; cursor: ns-resize; }
+  #cropWindow i[data-h=ne] { right: -5px; top: -5px; cursor: nesw-resize; }
+  #cropWindow i[data-h=e]  { right: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+  #cropWindow i[data-h=se] { right: -5px; bottom: -5px; cursor: nwse-resize; }
+  #cropWindow i[data-h=s]  { left: calc(50% - 5px); bottom: -5px; cursor: ns-resize; }
+  #cropWindow i[data-h=sw] { left: -5px; bottom: -5px; cursor: nesw-resize; }
+  #cropWindow i[data-h=w]  { left: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.6rem; margin: 1rem 0 0.9rem; }
+  .stat { background: var(--panel-2); border: 1px solid var(--border); padding: 0.6rem 0.75rem; min-width: 0; }
+  .stat b { display: block; font-family: var(--font-pixel); font-weight: 400; font-size: 1.05rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat span { font-size: 0.74rem; color: var(--muted); }
+  @media (max-width: 560px) { .stats { grid-template-columns: 1fr; } }
+
+  .quality-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.82rem; margin-bottom: 0.4rem; }
+  .quality-head .q-name { color: var(--muted); }
+  .quality-head .q-val { font-family: var(--font-mono); font-size: 0.78rem; color: var(--muted); }
+  .quality-head .q-val b { font-weight: 600; }
+  .quality-bar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; height: 10px; }
+  .quality-bar i { background: #14100e; border: 1px solid var(--border); transition: background 0.2s; }
+  .quality-bar i.on { border-color: transparent; }
+  .site-footer {
+    position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 0 1.25rem 2rem;
+    color: var(--muted); font-size: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem;
+  }
+  .site-footer a { color: var(--muted); }
+  .site-footer a:hover { color: var(--copper-bright); }
+  .quality-note { font-size: 0.74rem; color: var(--muted-2); margin-top: 0.35rem; }
+
+  /* ---------- generate / downloads ---------- */
+  .status-line { text-align: center; min-height: 1.4em; margin-top: 0.55rem; font-size: 0.8rem; color: var(--muted); }
+  .downloads { display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.9rem; }
+  .downloads:empty { display: none; }
+  .downloads .done { font-size: 0.8rem; color: var(--verdigris-ink); margin-bottom: 0.1rem; }
+  .downloads a {
+    display: flex; align-items: center; gap: 0.6rem; padding: 0.55rem 0.8rem; text-decoration: none; color: var(--text);
+    background: var(--slot); border: 1px solid var(--border); font-size: 0.85rem; font-weight: 600;
+    box-shadow: inset 1px 1px 0 var(--edge-hi), inset -1px -1px 0 var(--edge-lo);
+  }
+  .downloads a:hover { border-color: var(--copper); color: var(--copper-bright); }
+  .downloads a small { margin-left: auto; font-weight: 400; color: var(--muted); font-size: 0.74rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+
+  .spinner {
+    display: inline-block; width: 12px; height: 12px; border: 2px solid var(--border-hi); border-top-color: var(--copper);
+    border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: -2px; margin-right: 0.4rem;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .tag { font-size: 0.76rem; color: var(--muted); font-family: var(--font-ui); text-transform: none; letter-spacing: 0; font-weight: 500; }
+
+
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <a class="brand" href="/" aria-label="i2bs home">
+    <svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
+      <rect x="2" y="5" width="28" height="22" fill="#8a5a3b"/><rect x="4" y="7" width="24" height="18" fill="#2a1f19"/>
+      <path d="M6 7h6v13l-3-2.5L6 20z" fill="#d98a5b"/><path d="M13 7h6v13l-3-2.5L13 20z" fill="#5fb59a"/>
+      <path d="M20 7h6v13l-3-2.5L20 20z" fill="#efe6dc"/><rect x="2" y="25" width="28" height="3" fill="#a56d46"/>
+    </svg>
+    <span class="brand-text">
+      <span class="wordmark">i<b>2</b>bs</span>
+      <span class="tagline">Turn any image into a wall of banners on shelves</span>
+    </span>
+  </a>
+  <span class="header-spacer"></span>
+  {% if jar.available %}
+    <span class="jar-pill ok" title="Banner textures are read from your own Minecraft install."><i></i>Minecraft textures: {{ jar.jar }}</span>
+  {% else %}
+    <span class="jar-pill missing" title="{{ jar.message }}"><i></i>No Minecraft jar found &mdash; limited modes</span>
+  {% endif %}
+</header>
+
+<main>
+  <div class="layout">
+
+    <section class="panel" id="uploadPanel">
+      <h2 class="panel-title">Image</h2>
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose an image to upload">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+        <div class="dz-title">Drop an image, or click to browse</div>
+        <div class="dz-sub">PNG, JPG, GIF, WebP &middot; up to 25&nbsp;MB &middot; or paste</div>
+        <input type="file" id="fileInput" accept="image/*">
+      </div>
+      <div id="uploadSummary" class="upload-summary hidden">
+        <img id="thumbImg" alt="Uploaded image thumbnail">
+        <div class="meta"><strong id="fileName"></strong><span id="fileDims"></span></div>
+        <button type="button" class="secondary" id="changeImageBtn" style="margin-left:auto;">Change</button>
+      </div>
+      <div id="uploadError" class="error hidden" role="alert"></div>
+    </section>
+
+    <section class="panel" id="modePanel">
+      <h2 class="panel-title">Color mode</h2>
+      <div class="mode-cards" role="radiogroup" aria-label="Color mode">
+        <label class="mode-card selected" data-mode="shape" data-needs-jar>
+          <input type="radio" name="mode" value="shape" checked>
+          <span class="mode-swatch" style="background: linear-gradient(135deg, {{ dyes.blue }} 0 50%, {{ dyes.white }} 50% 100%);"></span>
+          <span class="mc-text"><span class="mc-title">Shape-matched <span class="badge">best</span></span><span class="mc-desc">Banner patterns follow the edges in your image.</span></span>
+        </label>
+        <label class="mode-card" data-mode="detailed" data-needs-jar>
+          <input type="radio" name="mode" value="detailed">
+          <span class="mode-swatch" style="background: linear-gradient(90deg, {{ dye_hexes|join(', ') }}, {{ dye_hexes|reverse|join(', ') }});"></span>
+          <span class="mc-text"><span class="mc-title">Detailed</span><span class="mc-desc">16 dyes &times; one banner pattern. A wide palette.</span></span>
+        </label>
+        <label class="mode-card" data-mode="all">
+          <input type="radio" name="mode" value="all">
+          <span class="mode-swatch" style="background: linear-gradient(90deg, {{ dye_hexes|join(', ') }});"></span>
+          <span class="mc-text"><span class="mc-title">All dyes</span><span class="mc-desc">The 16 plain dye-color banners. Clean and flat.</span></span>
+        </label>
+        <label class="mode-card" data-mode="custom">
+          <input type="radio" name="mode" value="custom">
+          <span class="mode-swatch" id="customSwatch"></span>
+          <span class="mc-text"><span class="mc-title">Custom colors</span><span class="mc-desc">Plain banners in only the dyes you pick.</span></span>
+        </label>
+      </div>
+      <div id="customColors" class="custom-colors hidden">
+        <div class="cc-head">
+          <span class="cc-title">Colors to use <output id="ccCount"></output></span>
+          <span class="cc-presets">
+            <button type="button" class="chip" data-preset="rgb">RGB</button>
+            <button type="button" class="chip" data-preset="gray">Grays</button>
+            <button type="button" class="chip" data-preset="all">All</button>
+            <button type="button" class="chip" data-preset="none">None</button>
+          </span>
+        </div>
+        <div class="swatch-grid" role="group" aria-label="Dye colors to use">
+          {% for name, hex in dyes.items() %}
+          <label class="dye" title="{{ name|replace('_', ' ') }}"><input type="checkbox" class="dye-cb" value="{{ name }}" aria-label="{{ name|replace('_', ' ') }}" {% if name in default_colors %}checked{% endif %}><span style="background: {{ hex }};"></span></label>
+          {% endfor %}
+        </div>
+        <div class="cc-head" style="margin-top:0.9rem; margin-bottom:0.45rem;"><span class="cc-title">Apply colors</span></div>
+        <div class="segmented" role="radiogroup" aria-label="How the selected colors are applied">
+          <label><input type="radio" name="colormap" value="nearest" checked><span>Nearest color</span></label>
+          <label><input type="radio" name="colormap" value="scale"><span>Scale to colors</span></label>
+        </div>
+        <p id="customHint" class="hint"></p>
+      </div>
+      {% if not jar.available %}
+        <p class="hint" style="margin-top:0.7rem;">Shape-matched and Detailed need banner textures from a Minecraft client jar. Install the game, or set <code>I2BS_JAR</code> to a jar path, then restart.</p>
+      {% endif %}
+    </section>
+
+    <section class="panel" id="previewPanel" aria-label="Preview">
+      <h2 class="panel-title">
+        <span>Preview</span><span class="spacer"></span>
+        <span class="tag" aria-live="polite"><span id="previewSpinner" class="spinner hidden"></span><span id="previewStatus"></span></span>
+      </h2>
+
+      <div id="previewError" class="error hidden" role="alert"></div>
+      <div id="suggestionBox" class="suggestion hidden"></div>
+      <div id="structureWarning" class="warning hidden">This build exceeds the vanilla structure block's 48-block-per-axis limit. The .nbt file will still be written but a plain structure block can't load it &mdash; use .schem or .litematic, or lower the height.</div>
+
+      <div id="previewPlaceholder" class="preview-empty">
+        <h2>Your build appears here</h2>
+        <p>Drop in an image and tune it live. Nothing is generated until you press the button.</p>
+        <ol class="steps">
+          <li><span class="n">01</span><b>Add an image</b>Any picture works; logos and pixel art come out best.</li>
+          <li><span class="n">02</span><b>Tune the look</b>Pick a mode, set the size, crop right on the preview.</li>
+          <li><span class="n">03</span><b>Export</b>Get a Litematica, WorldEdit or structure file.</li>
+        </ol>
+      </div>
+
+      <div id="previewContent" class="hidden">
+        <div class="compare">
+          <div>
+            <div class="compare-label"><span>Original &middot; drag to crop</span><button type="button" class="chip hidden" id="cropReset">Reset crop</button></div>
+            <div class="img-wrap original"><div id="origStage" style="position:relative; display:inline-block; line-height:0;"><img id="originalImg" alt="Original image"><div id="cropWindow" class="hidden" title="Drag to move, drag the handles to resize, double-click to reset"><i data-h="nw"></i><i data-h="n"></i><i data-h="ne"></i><i data-h="e"></i><i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i></div></div></div>
+          </div>
+          <div>
+            <div class="compare-label"><span id="previewLabel">Matched</span></div>
+            <div class="img-wrap"><img id="previewImg" alt="Matched banner preview"></div>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat"><b id="statBlocks">&ndash;</b><span>shelf blocks (W &times; H)</span></div>
+          <div class="stat"><b id="statBanners">&ndash;</b><span>banners (W &times; H)</span></div>
+          <div class="stat"><b id="statPalette">&ndash;</b><span>distinct banners used</span></div>
+        </div>
+
+        <div class="quality">
+          <div class="quality-head"><span class="q-name">Color match: <b id="qualityText">&ndash;</b></span><span class="q-val" id="qualityVal"></span></div>
+          <div class="quality-bar" id="qualityBar" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="quality-note" id="qualityNote"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="settingsPanel">
+      <h2 class="panel-title">Build settings</h2>
+      <fieldset>
+        <legend>Wood variant</legend>
+        <div class="select-wrap">
+          <span class="swatch" id="woodSwatch"></span>
+          <select id="woodSelect" aria-label="Wood variant">
+            {% for w in wood_variants %}<option value="{{ w }}" {% if w == 'oak' %}selected{% endif %}>{{ w|replace('_', ' ') }}</option>{% endfor %}
+            <option value="mixed">mixed (per block)</option>
+          </select>
+        </div>
+        <div id="woodPicker" class="wood-picker hidden">
+          <div class="cc-head">
+            <span class="cc-title">Woods to use <output id="wpCount"></output></span>
+            <span class="cc-presets">
+              <button type="button" class="chip" data-wood-preset="all">All</button>
+              <button type="button" class="chip" data-wood-preset="none">None</button>
+            </span>
+          </div>
+          <div class="swatch-grid wood-grid" role="group" aria-label="Woods to use">
+            {% for name, hex in wood_hexes.items() %}
+            <label class="dye" title="{{ name|replace('_', ' ') }}"><input type="checkbox" class="wood-cb" value="{{ name }}" aria-label="{{ name|replace('_', ' ') }}" checked><span style="background: {{ hex }};"></span></label>
+            {% endfor %}
+          </div>
+          <p class="hint" id="woodHint">Each block gets whichever wood best matches the image around its banners.</p>
+        </div>
+        <div id="woodSuggest" class="wood-suggest hidden">
+          <span id="woodSuggestText"></span>
+          <button type="button" class="chip" id="woodSuggestUse">Use it</button>
+        </div>
+      </fieldset>
+
+      <fieldset class="divided">
+        <legend>
+          <span>Size (blocks)</span>
+          <label class="row" style="margin:0; font-size:0.72rem; text-transform:none; letter-spacing:0; font-weight:500; color: var(--muted);">
+            <input type="checkbox" id="lockAspectCheck" checked> Lock aspect
+          </label>
+        </legend>
+        <div class="slider-row">
+          <span class="lbl">Width <b id="widthVal">32</b></span>
+          <input type="range" id="widthRange" min="1" max="300" value="32" disabled aria-label="Width in blocks">
+        </div>
+        <div class="slider-row">
+          <span class="lbl">Height <b id="heightVal">32</b></span>
+          <input type="range" id="heightRange" min="1" max="160" value="32" aria-label="Height in blocks">
+        </div>
+      </fieldset>
+
+      <fieldset class="divided">
+        <legend><span>Priority</span><output id="edgeVal">color</output></legend>
+        <input type="range" id="edgeRange" min="0" max="100" value="0" step="5" aria-label="Color versus edge priority">
+        <div class="scale-labels"><span>color</span><span>edge</span></div>
+        <p class="hint">Color keeps truer averages with softer edges. Edge keeps text and thin strokes crisp at some cost to color.</p>
+      </fieldset>
+
+      <fieldset class="divided">
+        <label class="row"><input type="checkbox" id="autoCropCheck" checked> Auto-crop</label>
+        <p class="hint indent">Trims thin borders around the image.</p>
+        <label class="row" style="margin-top:0.7rem;"><input type="checkbox" id="autoAlignCheck" checked> Auto-align</label>
+        <p class="hint indent">Crops to whole pixels per banner to avoid edge artifacts.</p>
+        <label class="row" style="margin-top:0.7rem;"><input type="checkbox" id="plainFillsCheck" checked> Clean fills</label>
+        <p class="hint indent">Fills use plain or thin-border banners only (shape-matched mode).</p>
+      </fieldset>
+
+      <fieldset class="divided">
+        <legend><span>Color fidelity</span><output id="fidelityOut"><span id="fidelityVal">0</span>%</output></legend>
+        <input type="range" id="fidelityRange" min="0" max="100" value="0" step="5" aria-label="Color fidelity (dithering)">
+        <p class="hint">Spreads color error onto neighbors so regions average closer to the image, at the cost of a speckled look. <span id="fidelityNote" class="hidden">Not used in shape-matched mode.</span></p>
+      </fieldset>
+    </section>
+
+    <section class="panel" id="generatePanel">
+      <h2 class="panel-title">Export</h2>
+      <div class="formats">
+        <label class="fmt-card"><input type="checkbox" class="fmt" value="litematic" checked><span class="ext">.litematic</span><span class="for">Litematica</span></label>
+        <label class="fmt-card"><input type="checkbox" class="fmt" value="schem"><span class="ext">.schem</span><span class="for">WorldEdit / FAWE</span></label>
+        <label class="fmt-card"><input type="checkbox" class="fmt" value="nbt"><span class="ext">.nbt</span><span class="for">48 Blocks Max</span></label>
+      </div>
+      <button type="button" class="primary" id="generateBtn" disabled>Generate schematic</button>
+      <div id="generateStatus" class="status-line" aria-live="polite"></div>
+      <div id="generateError" class="error hidden" role="alert" style="margin-top:0.9rem;"></div>
+      <div id="generateWarning" class="warning hidden" style="margin-top:0.9rem;"></div>
+      <div id="downloads" class="downloads"></div>
+    </section>
+
+  </div>
+</main>
+
+<footer class="site-footer">
+  <span>i2bs v{{ version }} &middot; <a href="https://github.com/m-cro/i2bs" rel="noopener" target="_blank">GitHub</a></span>
+</footer>
+
+
+<script>
+const $ = (id) => document.getElementById(id);
+const JAR = {{ jar|tojson }};
+const WOOD_HEXES = {{ wood_hexes|tojson }};
+const MAX_UPLOAD = 25 * 1024 * 1024;
+let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null };
+let previewTimer = null, previewSeq = 0, previewAbort = null;
+
+const show = (el, visible) => el.classList.toggle('hidden', !visible);
+const currentMode = () => document.querySelector('input[name=mode]:checked').value;
+const DYES = {{ dyes|tojson }};
+const selectedColors = () => Array.from(document.querySelectorAll('.dye-cb:checked')).map(el => el.value);
+const colorMap = () => document.querySelector('input[name=colormap]:checked').value;
+const COLORMAP_HINTS = {
+  nearest: 'Each pixel snaps to the closest selected color. Keeps hues where the palette allows.',
+  scale: "The image's light-to-dark range is stretched across your colors, dark to light. A dim image still uses every color.",
+};
+const selectedWoods = () => Array.from(document.querySelectorAll('.wood-cb:checked')).map(el => el.value);
+const isMixedWood = () => $('woodSelect').value === 'mixed';
+const needsColors = () => (currentMode() === 'custom' && selectedColors().length === 0) || (isMixedWood() && selectedWoods().length === 0);
+const refreshGenerateEnabled = () => { $('generateBtn').disabled = !state.token || needsColors(); };
+
+// fetch + JSON that never surfaces a raw parse error (proxies / crashes can return HTML)
+async function api(url, opts) {
+  let res;
+  try { res = await fetch(url, opts); }
+  catch (e) { if (e.name === 'AbortError') throw e; throw new Error("Can't reach the i2bs server. Is it still running?"); }
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* non-JSON body */ }
+  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status}).`);
+  if (!data) throw new Error('The server sent an unexpected response.');
+  return data;
+}
+
+function currentSettings() {
+  return {
+    mode: currentMode(),
+    colors: selectedColors().join(','),
+    color_map: colorMap(),
+    wood: $('woodSelect').value,
+    woods: selectedWoods().join(','),
+    height: parseInt($('heightRange').value, 10),
+    width: parseInt($('widthRange').value, 10),
+    lock_aspect: $('lockAspectCheck').checked,
+    fidelity: parseInt($('fidelityRange').value, 10),
+    edge_priority: parseInt($('edgeRange').value, 10),
+    auto_crop: $('autoCropCheck').checked,
+    plain_fills: $('plainFillsCheck').checked,
+    auto_align: $('autoAlignCheck').checked,
+  };
+}
+
+function edgeLabel(v) { return v === 0 ? 'color' : v === 100 ? 'edge' : `${v}% edge`; }
+
+// ---- mode cards ----
+function paintCustomSwatch() {
+  const picked = selectedColors();
+  const n = picked.length;
+  $('customSwatch').style.background = n
+    ? `linear-gradient(90deg, ${picked.map((c, i) => `${DYES[c]} ${i * 100 / n}% ${(i + 1) * 100 / n}%`).join(', ')})`
+    : 'repeating-linear-gradient(135deg, #3b322c 0 4px, #2a2420 4px 8px)';
+  $('ccCount').textContent = `${n} of 16`;
+  $('customHint').classList.toggle('warn', n === 0);
+  $('customHint').textContent = n === 0 ? 'Pick at least one color to continue.' : COLORMAP_HINTS[colorMap()];
+}
+function syncModeUi() {
+  const isShape = currentMode() === 'shape';
+  show($('customColors'), currentMode() === 'custom');
+  paintCustomSwatch();
+  refreshGenerateEnabled();
+  $('fidelityRange').disabled = isShape;
+  $('plainFillsCheck').disabled = !isShape;
+  show($('fidelityNote'), isShape);
+  $('previewLabel').textContent = JAR.available || currentMode() === 'shape' ? 'Matched' : 'Matched (flat colors)';
+  document.querySelectorAll('.mode-card').forEach(c => c.classList.toggle('selected', c.querySelector('input').checked));
+}
+document.querySelectorAll('.mode-card').forEach(card => {
+  const input = card.querySelector('input');
+  if (!JAR.available && card.hasAttribute('data-needs-jar')) {
+    card.classList.add('disabled');
+    input.disabled = true; input.checked = false;
+    card.title = 'Needs a Minecraft client jar (not found).';
+    card.querySelector('.mc-title').insertAdjacentHTML('beforeend', ' <span class="badge lock">needs jar</span>');
+    card.querySelector('.badge:not(.lock)')?.remove();
+  }
+  input.addEventListener('change', () => { syncModeUi(); schedulePreview(0); });
+});
+document.querySelectorAll('.dye-cb').forEach(cb => cb.addEventListener('change', () => { syncModeUi(); schedulePreview(150); }));
+document.querySelectorAll('input[name=colormap]').forEach(r => r.addEventListener('change', () => { paintCustomSwatch(); schedulePreview(0); }));
+const PRESETS = {
+  rgb: ['red', 'green', 'blue'], gray: ['white', 'light_gray', 'gray', 'black'],
+  all: Object.keys(DYES), none: [],
+};
+document.querySelectorAll('[data-preset]').forEach(btn => btn.addEventListener('click', () => {
+  const on = new Set(PRESETS[btn.dataset.preset]);
+  document.querySelectorAll('.dye-cb').forEach(cb => { cb.checked = on.has(cb.value); });
+  syncModeUi(); schedulePreview(0);
+}));
+if (!JAR.available) {
+  const fallback = document.querySelector('input[name=mode][value=all]');
+  fallback.checked = true;
+}
+
+// ---- wood ----
+function paintWoodSwatch() {
+  if (!isMixedWood()) { $('woodSwatch').style.background = WOOD_HEXES[$('woodSelect').value] || '#888'; return; }
+  const picked = selectedWoods(), n = picked.length;
+  $('woodSwatch').style.background = n
+    ? `linear-gradient(90deg, ${picked.map((w, i) => `${WOOD_HEXES[w]} ${i * 100 / n}% ${(i + 1) * 100 / n}%`).join(', ')})`
+    : 'repeating-linear-gradient(135deg, #3b322c 0 4px, #2a2420 4px 8px)';
+}
+function syncWoodUi() {
+  const mixed = isMixedWood(), n = selectedWoods().length;
+  show($('woodPicker'), mixed);
+  $('wpCount').textContent = `${n} of ${Object.keys(WOOD_HEXES).length}`;
+  $('woodHint').classList.toggle('warn', n === 0);
+  if (n === 0) $('woodHint').textContent = 'Pick at least one wood to continue.';
+  else if (!state.woodsUsed) $('woodHint').textContent = 'Each block gets whichever wood best matches the image around its banners.';
+  paintWoodSwatch(); updateWoodSuggestion(); refreshGenerateEnabled();
+}
+function showWoodsUsed(used) {
+  state.woodsUsed = isMixedWood() && used ? used : null;
+  if (!state.woodsUsed || !selectedWoods().length) return;
+  const names = used.map(w => w.replace('_', ' '));
+  $('woodHint').textContent = `This image uses ${names.length} of them: ${names.join(', ')}.`;
+}
+function updateWoodSuggestion() {
+  const box = $('woodSuggest');
+  if (isMixedWood() || !state.suggestedWood || state.suggestedWood === $('woodSelect').value) { show(box, false); return; }
+  $('woodSuggestText').textContent = `${state.suggestedWood.replace('_', ' ')} suits this image`;
+  show(box, true);
+}
+$('woodSuggestUse').addEventListener('click', () => { $('woodSelect').value = state.suggestedWood; syncWoodUi(); schedulePreview(0); });
+$('woodSelect').addEventListener('change', () => { state.woodsUsed = null; syncWoodUi(); schedulePreview(0); });
+document.querySelectorAll('.wood-cb').forEach(cb => cb.addEventListener('change', () => { state.woodsUsed = null; syncWoodUi(); schedulePreview(150); }));
+document.querySelectorAll('[data-wood-preset]').forEach(btn => btn.addEventListener('click', () => {
+  const all = btn.dataset.woodPreset === 'all';
+  document.querySelectorAll('.wood-cb').forEach(cb => { cb.checked = all; });
+  state.woodsUsed = null; syncWoodUi(); schedulePreview(0);
+}));
+
+// ---- upload ----
+const dropzone = $('dropzone'), fileInput = $('fileInput');
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; dropzone.classList.add('drag'); });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; dropzone.classList.remove('drag'); } });
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; dropzone.classList.remove('drag');
+  const file = Array.from(e.dataTransfer.files).find(f => f.type.startsWith('image/'));
+  if (file) uploadFile(file); else showUploadError("That doesn't look like an image file.");
+});
+window.addEventListener('paste', (e) => {
+  const item = Array.from(e.clipboardData?.items || []).find(i => i.type.startsWith('image/'));
+  if (item) { const f = item.getAsFile(); if (f) uploadFile(f); }
+});
+fileInput.addEventListener('change', () => { if (fileInput.files.length) uploadFile(fileInput.files[0]); });
+$('changeImageBtn').addEventListener('click', resetToEmptyState);
+
+function showUploadError(msg) { $('uploadError').textContent = msg; show($('uploadError'), true); }
+
+function resetToEmptyState() {
+  clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++;
+  state.token = null; state.suggestedWood = null; state.cropRect = null; state.cropBox = null; state.exceedsStructureLimit = false;
+  show($('uploadSummary'), false); show(dropzone, true); fileInput.value = '';
+  show($('previewContent'), false); show($('previewPlaceholder'), true);
+  show($('suggestionBox'), false); show($('previewError'), false); show($('previewSpinner'), false); $('previewStatus').textContent = '';
+  updateStructureWarning(); show($('woodSuggest'), false);
+  $('downloads').innerHTML = ''; show($('generateWarning'), false); show($('generateError'), false);
+  $('generateBtn').disabled = true; $('generateStatus').textContent = '';
+}
+
+async function uploadFile(file) {
+  show($('uploadError'), false);
+  if (!file.type.startsWith('image/')) return showUploadError("That doesn't look like an image file.");
+  if (file.size > MAX_UPLOAD) return showUploadError('That file is too large (the limit is 25 MB).');
+  const fd = new FormData();
+  fd.append('image', file, file.name || 'pasted-image.png');
+  try {
+    const data = await api('/api/upload', { method: 'POST', body: fd });
+    state.token = data.token; state.cropRect = null; state.cropBox = null;
+    state.suggestedWood = data.suggested_wood;
+    if (data.suggested_wood && !isMixedWood()) { $('woodSelect').value = data.suggested_wood; paintWoodSwatch(); }
+    $('thumbImg').src = data.thumbnail;
+    $('fileName').textContent = file.name || 'Pasted image';
+    $('fileDims').textContent = `${data.width} × ${data.height}`;
+    $('originalImg').src = data.thumbnail;
+    show($('uploadSummary'), true); show(dropzone, false);
+    show($('previewPlaceholder'), false); show($('previewContent'), true);
+    $('downloads').innerHTML = ''; show($('generateWarning'), false); show($('generateError'), false);
+    refreshGenerateEnabled(); $('generateStatus').textContent = '';
+    updateWoodSuggestion(); schedulePreview(0);
+  } catch (err) { showUploadError(err.message); }
+}
+
+function updateStructureWarning() {
+  show($('structureWarning'), document.querySelector('.fmt[value=nbt]').checked && state.exceedsStructureLimit);
+}
+document.querySelectorAll('.fmt').forEach(el => el.addEventListener('change', updateStructureWarning));
+
+// ---- live preview ----
+function schedulePreview(delay = 250) {
+  if (!state.token) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, delay);
+}
+
+function paintQuality(err) {
+  const level = err < 35 ? ['good', 'var(--verdigris)'] : err < 70 ? ['fair', 'var(--warn)'] : ['poor', 'var(--danger)'];
+  const lit = Math.max(1, Math.min(10, Math.round(10 - (err / 150) * 10)));  // more lit = better match
+  document.querySelectorAll('#qualityBar i').forEach((seg, i) => {
+    seg.classList.toggle('on', i < lit);
+    seg.style.background = i < lit ? level[1] : '';
+  });
+  $('qualityNote').textContent = currentMode() === 'custom' && colorMap() === 'scale'
+    ? 'Distance to the scaled colors, not your original image; lower is better.'
+    : 'Average per-pixel color error; lower is better.';
+  $('qualityText').textContent = level[0];
+  $('qualityText').style.color = level[1];
+  $('qualityVal').innerHTML = `avg error <b>${err}</b> / 441`;
+}
+
+async function runPreview() {
+  const mySeq = ++previewSeq;
+  if (previewAbort) previewAbort.abort();
+  if (needsColors()) {  // nothing to match against; don't bother the server
+    show($('previewSpinner'), false); $('previewStatus').textContent = '';
+    $('previewError').textContent = isMixedWood() && !selectedWoods().length
+      ? 'Pick at least one wood under Build settings to see a preview.'
+      : 'Pick at least one color in the Color mode panel to see a preview.';
+    show($('previewError'), true);
+    return;
+  }
+  previewAbort = new AbortController();
+  const s = currentSettings();
+  $('heightVal').textContent = s.height;
+  if (!s.lock_aspect) $('widthVal').textContent = s.width;
+  show($('previewSpinner'), true);
+  $('previewStatus').textContent = 'Updating…';
+  $('previewImg').classList.add('stale');
+  show($('previewError'), false);
+
+  const params = new URLSearchParams({
+    token: state.token, mode: s.mode, colors: s.colors, color_map: s.color_map, height: s.height, lock_aspect: s.lock_aspect ? '1' : '0',
+    edge_priority: s.edge_priority, auto_crop: s.auto_crop ? '1' : '0', plain_fills: s.plain_fills ? '1' : '0',
+    auto_align: s.auto_align ? '1' : '0', fidelity: s.fidelity, wood: s.wood, woods: s.woods,
+  });
+  if (!s.lock_aspect) params.set('width', s.width);
+  if (state.cropRect) ['crop_l', 'crop_t', 'crop_r', 'crop_b'].forEach((k, i) => params.set(k, state.cropRect[i]));
+  try {
+    const data = await api('/api/preview?' + params.toString(), { signal: previewAbort.signal });
+    if (mySeq !== previewSeq) return;
+    if (s.lock_aspect) { $('widthRange').value = data.block_cols; $('widthVal').textContent = data.block_cols; }
+    drawCropWindow(data.crop_box || null);
+    $('previewImg').src = data.preview;
+    $('statBlocks').textContent = `${data.block_cols} × ${data.block_rows}`;
+    $('statBanners').textContent = `${data.banner_cols} × ${data.block_rows}`;
+    $('statPalette').textContent = data.banners_used;
+    showWoodsUsed(data.woods_used);
+    paintQuality(data.mean_error);
+    if (data.suggestion) { $('suggestionBox').textContent = data.suggestion; show($('suggestionBox'), true); }
+    else show($('suggestionBox'), false);
+    state.exceedsStructureLimit = !!data.exceeds_structure_limit;
+    updateStructureWarning();
+    $('previewStatus').textContent = '';
+    $('previewImg').classList.remove('stale');
+  } catch (err) {
+    if (err.name === 'AbortError' || mySeq !== previewSeq) return;
+    $('previewError').textContent = err.message; show($('previewError'), true);
+    $('previewStatus').textContent = ''; $('previewImg').classList.remove('stale');
+  } finally {
+    if (mySeq === previewSeq) show($('previewSpinner'), false);
+  }
+}
+
+// ---- crop window over the original: drag to move, drag handles to resize ----
+// `state.cropRect` is the user's own crop (fractions l,t,r,b of the image); until
+// they touch the window it shows what the server actually used (auto-crop/align).
+const MIN_CROP = 0.05;
+function drawCropWindow(box) {
+  if (box !== undefined) state.cropBox = box;
+  const el = $('cropWindow'), img = $('originalImg');
+  if (!state.token) { el.classList.add('hidden'); return; }
+  const r = state.cropRect || state.cropBox || [0, 0, 1, 1];
+  const w = img.clientWidth, h = img.clientHeight;
+  el.style.left = (r[0] * w) + 'px'; el.style.top = (r[1] * h) + 'px';
+  el.style.width = ((r[2] - r[0]) * w) + 'px'; el.style.height = ((r[3] - r[1]) * h) + 'px';
+  el.classList.remove('hidden');
+  $('cropReset').classList.toggle('hidden', !state.cropRect);
+}
+function setCropRect(r) { state.cropRect = r; drawCropWindow(); schedulePreview(120); }
+(function () {
+  const el = $('cropWindow'), img = $('originalImg');
+  let drag = null;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    el.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, handle: e.target.dataset.h || 'move', start: (state.cropRect || state.cropBox || [0, 0, 1, 1]).slice() };
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = (e.clientX - drag.x) / img.clientWidth, dy = (e.clientY - drag.y) / img.clientHeight;
+    let [l, t, r, b] = drag.start;
+    const hd = drag.handle;
+    if (hd === 'move') {
+      const w = r - l, h = b - t;
+      l = clamp(l + dx, 0, 1 - w); t = clamp(t + dy, 0, 1 - h); r = l + w; b = t + h;
+    } else {
+      if (hd.includes('w')) l = clamp(l + dx, 0, r - MIN_CROP);
+      if (hd.includes('e')) r = clamp(r + dx, l + MIN_CROP, 1);
+      if (hd.includes('n')) t = clamp(t + dy, 0, b - MIN_CROP);
+      if (hd.includes('s')) b = clamp(b + dy, t + MIN_CROP, 1);
+    }
+    setCropRect([l, t, r, b]);
+  });
+  const end = () => { drag = null; };
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+  el.addEventListener('dblclick', () => setCropRect(null));
+  $('cropReset').addEventListener('click', () => setCropRect(null));
+  img.addEventListener('load', () => drawCropWindow());
+  window.addEventListener('resize', () => drawCropWindow());
+})();
+
+// ---- setting listeners ----
+$('fidelityRange').addEventListener('input', () => { $('fidelityVal').textContent = $('fidelityRange').value; schedulePreview(350); });
+['plainFillsCheck', 'autoCropCheck', 'autoAlignCheck'].forEach(id => $(id).addEventListener('change', () => schedulePreview(0)));
+$('edgeRange').addEventListener('input', () => { $('edgeVal').textContent = edgeLabel(parseInt($('edgeRange').value, 10)); schedulePreview(350); });
+$('heightRange').addEventListener('input', () => { $('heightVal').textContent = $('heightRange').value; schedulePreview(350); });
+$('widthRange').addEventListener('input', () => { $('widthVal').textContent = $('widthRange').value; schedulePreview(350); });
+$('lockAspectCheck').addEventListener('change', () => { $('widthRange').disabled = $('lockAspectCheck').checked; schedulePreview(0); });
+
+// ---- generate ----
+$('generateBtn').addEventListener('click', async () => {
+  if (!state.token) return;
+  const s = currentSettings();
+  const formats = Array.from(document.querySelectorAll('.fmt:checked')).map(el => el.value);
+  show($('generateWarning'), false);
+  if (!formats.length) { $('generateError').textContent = 'Pick at least one output format.'; show($('generateError'), true); return; }
+  show($('generateError'), false);
+  $('downloads').innerHTML = '';
+  $('generateBtn').disabled = true;
+  $('generateStatus').innerHTML = '<span class="spinner"></span>Generating…';
+  try {
+    const data = await api('/api/generate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: state.token, ...s, formats,
+        ...(state.cropRect ? { crop_l: state.cropRect[0], crop_t: state.cropRect[1], crop_r: state.cropRect[2], crop_b: state.cropRect[3] } : {}),
+      }),
+    });
+    const esc = (t) => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    $('downloads').innerHTML = `<div class="done">Done &mdash; ${data.block_cols} × ${data.block_rows} blocks. Files downloaded; grab them again here:</div>` +
+      data.files.map(f => `<a href="${esc(f.url)}" download>&darr; .${esc(f.format)}<small>${esc(f.name)}</small></a>`).join('');
+    // Also save the files right away, one click instead of two.
+    data.files.forEach((f, i) => setTimeout(() => {
+      const a = document.createElement('a'); a.href = f.url; a.download = '';
+      document.body.appendChild(a); a.click(); a.remove();
+    }, i * 300));
+    if (data.warning) { $('generateWarning').textContent = data.warning; show($('generateWarning'), true); }
+    $('generateStatus').textContent = '';
+  } catch (err) {
+    $('generateError').textContent = err.message; show($('generateError'), true);
+    $('generateStatus').textContent = '';
+  } finally {
+    refreshGenerateEnabled();
+  }
+});
+
+syncWoodUi();
+syncModeUi();
+resetToEmptyState();
+</script>
+</body>
+</html>

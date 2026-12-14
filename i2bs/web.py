@@ -1,0 +1,527 @@
+"""Local web UI for i2bs.
+
+Runs entirely on localhost -- it calls the same conversion code the CLI
+uses. Not meant to be exposed to a network; there's no auth and uploaded
+images are processed with no sandboxing beyond what Pillow already does.
+The shape/detailed modes and the real-banner preview read textures from your
+own local Minecraft client jar, which is why this isn't a hosted service.
+
+Flow: upload the image once (/api/upload), then the frontend re-requests
+a live preview (/api/preview) every time a setting changes, without
+re-uploading. Schematic files are only written on explicit request
+(/api/generate), since that's a heavier, deliberate action.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from flask import Flask, jsonify, render_template, request, send_from_directory, url_for
+from PIL import Image
+from werkzeug.exceptions import HTTPException
+
+import numpy as np
+
+from . import __version__
+from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
+from .colors import DEFAULT_CUSTOM_COLORS, DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
+from .litematic_writer import write_litematic
+from .palette import build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color
+from .schem_writer import write_schem
+from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
+
+WORK_DIR = Path(tempfile.gettempdir()) / "i2bs_web"
+WORK_DIR.mkdir(exist_ok=True)
+
+MAX_HEIGHT_BLOCKS = 160
+MAX_WIDTH_BLOCKS = 300
+PREVIEW_MAX_SIDE = 3000  # px; bigger builds get a scaled-down live preview
+SESSION_TTL_SECONDS = 2 * 60 * 60  # stale uploads and generated files get swept on the next upload
+MAX_IMAGE_PIXELS = 100_000_000  # refuse decompression-bomb images before decoding them
+TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
+
+log = logging.getLogger("i2bs")
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25MB upload cap
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+class SettingsError(Exception):
+    """The request's settings can't produce a build (reported to the user as a 400)."""
+
+
+@app.errorhandler(SettingsError)
+def _settings_error(exc: SettingsError):
+    return jsonify(error=str(exc)), 400
+
+
+@app.errorhandler(HTTPException)
+def _http_error(exc: HTTPException):
+    """The frontend always calls res.json(), so even framework errors (413, 404,
+    405...) must come back as JSON rather than an HTML error page."""
+    if exc.code == 413:
+        return jsonify(error="That file is too large (the limit is 25 MB)."), 413
+    return jsonify(error=exc.description or exc.name), exc.code
+
+
+@app.errorhandler(Exception)
+def _unexpected_error(exc: Exception):
+    log.exception("Unhandled error")
+    return jsonify(error="Something went wrong while processing that. Try different settings or another image."), 500
+
+_detailed_palette_cache: list | None = None
+_detailed_palette_error: str | None = None
+# token -> {"image": PIL.Image, "name": str, "touched": float}
+_sessions: dict[str, dict] = {}
+
+
+_textures_cache = None
+
+
+def get_textures():
+    """Banner textures from the local client jar, loaded once per process."""
+    global _textures_cache
+    if _textures_cache is None:
+        _textures_cache = BannerTextures(find_client_jar(None))
+    return _textures_cache
+
+
+def _attach_real_banner_tiles(grid) -> None:
+    """Flat-palette modes: swap the flat per-slot colors in the preview for real
+    banner renders (cloth shading + pattern). Silently keeps flat colors if no
+    client jar is available."""
+    if grid.shape_tiles is not None:
+        return
+    try:
+        textures = get_textures()
+    except FileNotFoundError:
+        return
+    attach_banner_tiles(grid, textures)
+
+
+def _shelf_faces(woods) -> dict:
+    """Shelf front faces for `woods`, from the client jar when there is one
+    (flat stand-ins otherwise)."""
+    try:
+        textures = get_textures()
+    except FileNotFoundError:
+        textures = None
+    return shelf_faces(textures, woods)
+
+
+def _woods_used(grid, settings) -> list[str]:
+    if grid.woods is None:
+        return [settings["wood"]]
+    return [w for w in WOOD_VARIANTS if any(w in row for row in grid.woods)]
+
+
+def get_detailed_palette():
+    """Built once per server process -- the client jar's textures don't change."""
+    global _detailed_palette_cache, _detailed_palette_error
+    if _detailed_palette_cache is None and _detailed_palette_error is None:
+        try:
+            jar = find_client_jar(None)
+            textures = BannerTextures(jar)
+            _detailed_palette_cache = dedupe_by_color(build_detailed_palette(textures))
+        except FileNotFoundError as exc:
+            _detailed_palette_error = str(exc)
+    return _detailed_palette_cache
+
+
+def build_palette(mode: str, colors: tuple[str, ...] = ()):
+    if mode == "custom":
+        if not colors:
+            raise SettingsError("Pick at least one color for custom mode.")
+        return build_custom_palette(colors)
+    if mode == "detailed":
+        palette = get_detailed_palette()
+        if palette is None:
+            raise FileNotFoundError(_detailed_palette_error)
+        return palette
+    return build_all_palette()
+
+
+_shape_bank_cache = None
+_shape_bank_error: str | None = None
+
+
+def get_shape_bank():
+    """Built once per server process (needs the local client jar's textures)."""
+    global _shape_bank_cache, _shape_bank_error
+    if _shape_bank_cache is None and _shape_bank_error is None:
+        try:
+            _shape_bank_cache = build_shape_bank(BannerTextures(find_client_jar(None)))
+        except FileNotFoundError as exc:
+            _shape_bank_error = str(exc)
+    if _shape_bank_cache is None:
+        raise FileNotFoundError(_shape_bank_error)
+    return _shape_bank_cache
+
+
+def _make_grid(image, settings):
+    """Returns (grid, candidate_count, flat_palette_or_None)."""
+    color_map = settings["color_map"] if settings["mode"] == "custom" else "nearest"
+    common = dict(
+        color_map=color_map,
+        edge_amount=settings["edge_amount"], blocks_wide=settings["width"],
+        auto_crop=settings["auto_crop"],
+        auto_align=settings["auto_align"], crop_offset=settings["crop_offset"],
+        crop_rect=settings["crop_rect"],
+        wood_faces=_shelf_faces(settings["woods"]) if settings["wood"] == MIXED_WOOD else None,
+    )
+    if settings["mode"] == "shape":
+        bank = get_shape_bank()
+        grid = image_to_slot_grid(
+            image, settings["height"], None, shape_bank=bank,
+            plain_fills=settings["plain_fills"], **common,
+        )
+        return grid, len(bank.entries), None
+    palette = build_palette(settings["mode"], settings["colors"])
+    grid = image_to_slot_grid(image, settings["height"], palette, dither_strength=settings["dither_strength"], **common)
+    return grid, len(palette), palette
+
+
+def _detailed_comparison(session: dict, settings: dict):
+    """What "detailed" mode would score for the same crop/size as the current
+    preview -- cached per session so slider drags that don't change the geometry
+    don't pay for a second full conversion. None if no client jar is available."""
+    key = (
+        settings["height"], settings["width"], settings["edge_amount"],
+        settings["auto_crop"], settings["auto_align"], settings["crop_offset"], settings["crop_rect"],
+    )
+    cached = session.get("detailed_cmp")
+    if cached and cached[0] == key:
+        return cached[1]
+    try:
+        grid, _, _ = _make_grid(session["image"], {**settings, "mode": "detailed", "dither_strength": 0.0})
+    except FileNotFoundError:
+        grid = None
+    session["detailed_cmp"] = (key, grid)
+    return grid
+
+
+def _sweep_sessions():
+    cutoff = time.time() - SESSION_TTL_SECONDS
+    for token in [t for t, s in _sessions.items() if s["touched"] < cutoff]:
+        _sessions.pop(token, None)
+    # Generated schematics live in WORK_DIR/<token>/ -- remove old ones too.
+    for child in WORK_DIR.iterdir():
+        try:
+            if child.is_dir() and child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _safe_stem(name: str) -> str:
+    """Filename stem that is safe on every OS and in a Content-Disposition header."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).stem).strip("._-")
+    return stem[:64] or "i2bs"
+
+
+def _jar_status() -> dict:
+    try:
+        jar = find_client_jar(None)
+    except FileNotFoundError as exc:
+        return {"available": False, "message": str(exc)}
+    return {"available": True, "jar": jar.parent.name}
+
+
+def _parse_settings(args) -> dict:
+    mode = args.get("mode", "shape")
+    if mode not in ("custom", "all", "detailed", "shape"):
+        mode = "shape"
+    try:
+        edge_priority = float(args.get("edge_priority", 0))
+    except (TypeError, ValueError):
+        edge_priority = 0.0
+    edge_amount = max(0.0, min(1.0, edge_priority / 100))
+    try:
+        height = int(args.get("height", 32))
+    except (TypeError, ValueError):
+        height = 32
+    height = max(1, min(height, MAX_HEIGHT_BLOCKS))
+
+    lock_aspect = str(args.get("lock_aspect", "1")).lower() in ("1", "true", "on")
+    width = None
+    if not lock_aspect:
+        try:
+            width = int(args.get("width", 32))
+        except (TypeError, ValueError):
+            width = 32
+        width = max(1, min(width, MAX_WIDTH_BLOCKS))
+
+    try:
+        fidelity = float(args.get("fidelity", 0))
+    except (TypeError, ValueError):
+        fidelity = 0.0
+    dither_strength = max(0.0, min(1.0, fidelity / 100))
+
+    wood = args.get("wood", "oak")
+    if wood not in WOOD_VARIANTS and wood != MIXED_WOOD:
+        wood = "oak"
+    woods = parse_wood_names(args.get("woods", ",".join(WOOD_VARIANTS)), strict=False)
+    if wood == MIXED_WOOD and not woods:
+        raise SettingsError("Pick at least one wood for mixed wood.")
+
+    plain_fills = str(args.get("plain_fills", "")).lower() in ("1", "true", "on")
+    auto_crop = str(args.get("auto_crop", "")).lower() in ("1", "true", "on")
+    auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
+    crop_rect = None
+    try:
+        vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
+        l, t, r, b = (max(0.0, min(1.0, v)) for v in vals)
+        if r - l >= 0.01 and b - t >= 0.01:
+            crop_rect = (l, t, r, b)
+    except (KeyError, TypeError, ValueError):
+        pass
+    crop_offset = []
+    for key in ("crop_x", "crop_y"):
+        try:
+            crop_offset.append(max(0.0, min(1.0, float(args.get(key, 0.5)))))
+        except (TypeError, ValueError):
+            crop_offset.append(0.5)
+
+    color_map = "scale" if args.get("color_map") == "scale" else "nearest"
+    colors = parse_dye_names(args.get("colors", ",".join(DEFAULT_CUSTOM_COLORS)), strict=False)
+    return {
+        "wood": wood, "woods": woods, "colors": colors, "color_map": color_map,
+        "mode": mode, "height": height, "width": width, "lock_aspect": lock_aspect,
+        "dither_strength": dither_strength, "edge_amount": edge_amount,
+        "auto_crop": auto_crop,
+        "auto_align": auto_align, "crop_offset": tuple(crop_offset), "crop_rect": crop_rect, "plain_fills": plain_fills,
+    }
+
+
+def _background_rgb(image: Image.Image) -> np.ndarray:
+    """Median color of the image's outer edge, a good guess at its background.
+    The shelf wood shows around every banner, so it should blend with that."""
+    arr = np.asarray(image, dtype=np.float64)
+    h, w = arr.shape[:2]
+    m = max(1, min(h, w) // 20)
+    edge = np.concatenate([arr[:m].reshape(-1, 3), arr[-m:].reshape(-1, 3),
+                           arr[:, :m].reshape(-1, 3), arr[:, -m:].reshape(-1, 3)])
+    return np.median(edge, axis=0)
+
+
+def _nearest_wood(avg_rgb) -> str:
+    return min(
+        WOOD_COLORS.items(),
+        key=lambda kv: sum((float(avg_rgb[i]) - kv[1][i]) ** 2 for i in range(3)),
+    )[0]
+
+
+def _png_data_url(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % rgb
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template(
+        "index.html",
+        jar=_jar_status(),
+        version=__version__,
+        wood_variants=WOOD_VARIANTS,
+        dye_hexes=[_hex(c) for c in DYE_COLORS.values()],
+        default_colors=list(DEFAULT_CUSTOM_COLORS),
+        dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
+        wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
+    )
+
+
+@app.route("/api/status", methods=["GET"])
+def api_status():
+    return jsonify(jar=_jar_status())
+
+
+@app.route("/api/upload", methods=["POST"])
+def api_upload():
+    _sweep_sessions()
+    file = request.files.get("image")
+    if file is None or file.filename == "":
+        return jsonify(error="Choose an image file first."), 400
+    try:
+        image = Image.open(file.stream)
+        image.load()
+        image = image.convert("RGB")
+    except Exception:
+        return jsonify(error="Couldn't read that as an image."), 400
+
+    token = uuid.uuid4().hex[:12]
+    _sessions[token] = {"image": image, "name": _safe_stem(file.filename), "touched": time.time()}
+
+    thumb = image.copy()
+    thumb.thumbnail((640, 640))
+    return jsonify(
+        token=token,
+        width=image.width,
+        height=image.height,
+        thumbnail=_png_data_url(thumb),
+        suggested_wood=_nearest_wood(_background_rgb(image)),
+    )
+
+
+@app.route("/api/preview", methods=["GET"])
+def api_preview():
+    token = request.args.get("token", "")
+    session = _sessions.get(token)
+    if session is None:
+        return jsonify(error="Upload an image first (session expired)."), 404
+    session["touched"] = time.time()
+
+    settings = _parse_settings(request.args)
+    try:
+        grid, palette_size, palette = _make_grid(session["image"], settings)
+    except FileNotFoundError as exc:
+        return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
+    _attach_real_banner_tiles(grid)
+    woods_used = _woods_used(grid, settings)
+    preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
+
+    suggestion = None
+    if settings["mode"] == "all" and grid.mean_error > 40:
+        detailed_grid = _detailed_comparison(session, settings)
+        if detailed_grid is not None:
+            if detailed_grid.mean_error < grid.mean_error * 0.75:
+                pct = round(100 * (1 - detailed_grid.mean_error / grid.mean_error))
+                suggestion = (
+                    f"This image has colors the “{settings['mode']}” palette can't match well "
+                    f"(avg error {grid.mean_error:.0f}). “detailed” mode would cut that by "
+                    f"~{pct}% (to {detailed_grid.mean_error:.0f}) using banner patterns."
+                )
+    if suggestion is None and settings["mode"] in ("custom", "all", "detailed") and settings["dither_strength"] == 0 and grid.mean_error > 55:
+        suggestion = "Color matching looks rough for this image -- try raising color fidelity, which usually helps a lot."
+
+    return jsonify(
+        preview=_png_data_url(preview_img),
+        block_cols=grid.block_cols,
+        block_rows=grid.block_rows,
+        banner_cols=grid.block_cols * 3,
+        palette_size=palette_size,
+        banners_used=len({e for row in grid.entries for e in row}),
+        mean_error=round(grid.mean_error, 1),
+        max_error=441,
+        crop_box=grid.crop_box,
+        crop_slack=grid.crop_slack,
+        suggestion=suggestion,
+        woods_used=woods_used,
+        exceeds_structure_limit=grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS,
+    )
+
+
+@app.route("/api/generate", methods=["POST"])
+def api_generate():
+    data = request.get_json(silent=True) or {}
+    token = data.get("token", "")
+    session = _sessions.get(token)
+    if session is None:
+        return jsonify(error="Upload an image first (session expired)."), 404
+    session["touched"] = time.time()
+
+    settings = _parse_settings(data)
+    wood = settings["wood"]
+    formats = [f for f in data.get("formats", ["litematic"]) if f in ("schem", "litematic", "nbt")] or ["litematic"]
+
+    try:
+        grid, palette_size, palette = _make_grid(session["image"], settings)
+    except FileNotFoundError as exc:
+        return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
+
+    out_token = uuid.uuid4().hex[:12]
+    out_dir = WORK_DIR / out_token
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    written = []
+    warning = None
+    for fmt in formats:
+        if fmt == "schem":
+            path = out_dir / f"{session['name']}.schem"
+            write_schem(grid, wood, path)
+        elif fmt == "litematic":
+            path = out_dir / f"{session['name']}.litematic"
+            write_litematic(grid, wood, path, name=session["name"])
+        elif fmt == "nbt":
+            path = out_dir / f"{session['name']}.nbt"
+            write_structure(grid, wood, path)
+            if grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS:
+                warning = (
+                    f"{grid.block_cols}x{grid.block_rows} exceeds the vanilla structure "
+                    f"block's {STRUCTURE_BLOCK_MAX_AXIS}-per-axis limit -- the .nbt file "
+                    "was still written but a plain structure block won't load it. Use "
+                    ".schem or .litematic instead, or lower the height."
+                )
+        else:
+            continue
+        written.append({"format": fmt, "name": path.name, "url": url_for("download", token=out_token, filename=path.name)})
+
+    return jsonify(
+        files=written,
+        block_cols=grid.block_cols,
+        block_rows=grid.block_rows,
+        palette_size=palette_size,
+        warning=warning,
+    )
+
+
+@app.route("/download/<token>/<filename>")
+def download(token, filename):
+    # Tokens are always 12 hex chars; anything else (e.g. "..") must never reach the filesystem.
+    out_dir = WORK_DIR / token
+    if not TOKEN_RE.match(token) or not out_dir.is_dir():
+        return jsonify(error="That download has expired. Generate the schematic again."), 404
+    return send_from_directory(out_dir, filename, as_attachment=True)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI locally.")
+    parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; don't expose it to a network you don't trust.")
+    parser.add_argument("--port", type=int, default=5050, help="Port (default: 5050)")
+    parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/detailed modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--open", action="store_true", help="Open the UI in your browser on start")
+    parser.add_argument("--debug", action="store_true", help="Flask debug mode (auto-reload; never enable on an exposed host)")
+    args = parser.parse_args(argv)
+    if args.assets:
+        jar = Path(args.assets).expanduser()
+        if not jar.is_file():
+            parser.error(f"--assets: not a file: {jar}")
+        os.environ[JAR_ENV_VAR] = str(jar)
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    status = _jar_status()
+    url = f"http://{args.host}:{args.port}"
+    log.info("i2bs running at %s", url)
+    if status["available"]:
+        log.info("Minecraft textures: %s", status["jar"])
+    else:
+        log.warning("No Minecraft client jar found -- shape/detailed modes are disabled. %s", status["message"])
+    if args.open:
+        import threading, webbrowser
+        threading.Timer(0.8, webbrowser.open, args=(url,)).start()
+    if args.debug:
+        app.run(host=args.host, port=args.port, debug=True)
+    else:
+        from waitress import serve  # production WSGI server; no Werkzeug debugger or dev-server warning
+        serve(app, host=args.host, port=args.port, threads=4)
+
+
+if __name__ == "__main__":
+    main()
