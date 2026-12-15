@@ -355,7 +355,7 @@ def index():
 
 @app.route("/theme-tex/<name>")
 def theme_texture(name):
-    """Decorative textures for the themes, from the user's own Minecraft install."""
+    """Background textures and the logo, from the user's own Minecraft install."""
     data = theme_assets.get(name)
     if data is None:
         return jsonify(error="Not available."), 404
@@ -491,7 +491,7 @@ def download(token, filename):
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI locally.")
     parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; don't expose it to a network you don't trust.")
-    parser.add_argument("--port", type=int, default=5050, help="Port (default: 5050)")
+    parser.add_argument("--port", type=int, default=32689, help="Port (default: 32689)")
     parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/color modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--open", action="store_true", help="Open the UI in your browser on start")

@@ -31,7 +31,7 @@
     --border: #252c4d; --border-hi: #3a4370;
     --edge-hi: rgba(220, 228, 255, 0.06); --edge-lo: rgba(0, 0, 0, 0.45);
     --text: #e8ecfb; --muted: #a7b0d2; --muted-2: #6b7397;
-    --copper: #a8c0ff; --copper-bright: #c8d6ff; --copper-deep: #5068b8; --copper-ink: #0a1030;
+    --copper: #a8c0ff; --copper-bright: #c8d6ff; --copper-ink: #0a1030;
     --verdigris: #f2e6a0; --verdigris-bg: #22223a; --verdigris-ink: #f7f0c8;
     --danger: #e0614f; --danger-bg: #2f1a17; --danger-ink: #f5bdb4;
     --warn: #e0b04f; --warn-bg: #2f2616; --warn-ink: #f3dba8;
@@ -49,10 +49,9 @@
     --radius: 0px; --radius-sm: 0px; --radius-btn: 0px; --radius-chip: 0px;
     --panel-border: 1px solid var(--border);
     --panel-shadow: inset 0 1px 0 var(--edge-hi), 0 12px 28px -18px rgba(0, 0, 0, 0.8);
-    --title-font: var(--font-pixel); --title-size: 0.78rem; --title-case: none; --title-spacing: 0.02em;
-    --title-color: var(--muted); --title-weight: 400; --title-marker: none;
-    --label-case: none; --label-spacing: 0; --detail-font: var(--font-pixel);
-    --btn-case: none; --btn-spacing: 0; --btn-weight: 600;
+    --title-font: var(--font-pixel); --title-size: 0.78rem; --title-spacing: 0.02em;
+    --title-color: var(--muted); --title-weight: 400;
+    --detail-font: var(--font-pixel);
     --btn-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.28), inset -2px -2px 0 rgba(0, 0, 0, 0.3);
     --btn-shadow-active: inset -2px -2px 0 rgba(255, 255, 255, 0.2), inset 2px 2px 0 rgba(0, 0, 0, 0.3);
     --control-shadow: inset 1px 1px 0 var(--edge-hi), inset -1px -1px 0 var(--edge-lo);
@@ -64,14 +63,13 @@
   html {
     -webkit-text-size-adjust: 100%;
     background-color: var(--page-color);
-    color-scheme: var(--scheme, dark);
+    color-scheme: dark;
   }
   body {
     margin: 0; min-height: 100vh; color: var(--text); font-family: var(--font-ui); font-size: 15px; line-height: 1.45;
   }
   a { color: var(--copper-bright); }
   :focus-visible { outline: 2px solid var(--copper-bright); outline-offset: 2px; }
-  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .hidden { display: none !important; }
 
   /* ---------- header ---------- */
@@ -126,10 +124,9 @@
   .panel:nth-child(4) { animation-delay: 0.15s; } .panel:nth-child(5) { animation-delay: 0.2s; }
   @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
   .panel-title {
-    font-family: var(--title-font); font-size: var(--title-size); text-transform: var(--title-case); letter-spacing: var(--title-spacing);
+    font-family: var(--title-font); font-size: var(--title-size); letter-spacing: var(--title-spacing);
     font-weight: var(--title-weight); color: var(--title-color); margin: 0 0 0.9rem; display: flex; align-items: center; gap: 0.6rem;
   }
-  .panel-title::before { content: ""; display: var(--title-marker); width: 8px; height: 8px; background: var(--copper); flex-shrink: 0; }
   .panel-title .spacer { flex: 1; }
 
 
@@ -137,7 +134,7 @@
   button { font-family: var(--font-ui); border: none; cursor: pointer; font-weight: 600; color: inherit; }
   button.primary {
     width: 100%; padding: 0.8rem 1.2rem; font-size: 1rem; background: var(--copper); color: var(--copper-ink);
-    border-radius: var(--radius-btn); text-transform: var(--btn-case); letter-spacing: var(--btn-spacing); font-weight: var(--btn-weight);
+    border-radius: var(--radius-btn); font-weight: 600;
     box-shadow: var(--btn-shadow);
     transition: background 0.1s, transform 0.05s;
   }
@@ -182,14 +179,13 @@
   .mc-desc { font-size: 0.76rem; color: var(--muted); line-height: 1.35; }
   .badge {
     font-family: var(--detail-font); font-size: 0.55rem; font-weight: 400; text-transform: uppercase; letter-spacing: 0.03em;
-    padding: 0.12rem 0.35rem; background: var(--copper); color: var(--copper-ink);
+    padding: 0.12rem 0.35rem; border-radius: var(--radius-chip);
+    background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-line);
   }
-  .badge { border-radius: var(--radius-chip); }
   .preview-empty, .fmt-card, .stat, .img-wrap, .segmented, .error, .warning,
   .select-wrap .swatch { border-radius: var(--radius-sm); }
   .segmented { overflow: hidden; }
   input[type=checkbox] { border-radius: min(var(--radius-sm), 5px); }
-  .badge.lock { background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-line); }
 
   /* ---------- custom color picker ---------- */
   .custom-colors { margin-top: 0.8rem; padding-top: 0.85rem; border-top: 1px solid var(--border); }
@@ -226,10 +222,10 @@
   fieldset:last-child { margin-bottom: 0; }
   fieldset + fieldset.divided, fieldset.divided { border-top: 1px solid var(--border); padding-top: 1rem; }
   legend {
-    color: var(--muted); font-size: 0.7rem; text-transform: var(--label-case); letter-spacing: var(--label-spacing); font-weight: 700;
+    color: var(--muted); font-size: 0.7rem; font-weight: 700;
     margin-bottom: 0.5rem; padding: 0; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
   }
-  legend output { color: var(--copper-bright); font-family: var(--font-mono); text-transform: none; letter-spacing: 0; font-size: 0.8rem; }
+  legend output { color: var(--copper-bright); font-family: var(--font-mono); letter-spacing: 0; font-size: 0.8rem; }
   label.row { display: flex; align-items: center; gap: 0.6rem; margin: 0.35rem 0; cursor: pointer; font-weight: 500; }
   input[type=checkbox] {
     appearance: none; -webkit-appearance: none; width: 18px; height: 18px; flex-shrink: 0; margin: 0; cursor: pointer;
@@ -300,8 +296,8 @@
 
   .compare { display: grid; gap: 1rem; }
   .file-meta { display: flex; gap: 0.45em; min-width: 0; }
-  .file-name { text-transform: none; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 26ch; }
-  .panel-title button.secondary { font-family: var(--font-ui); letter-spacing: 0; text-transform: none; font-weight: 600; }
+  .file-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 26ch; }
+  .panel-title button.secondary { font-family: var(--font-ui); letter-spacing: 0; font-weight: 600; }
   .compare-label {
     font-family: var(--detail-font); font-size: 0.68rem; color: var(--muted);
     margin-bottom: 0.45rem; display: flex; justify-content: space-between; align-items: center; min-height: 22px;
@@ -361,7 +357,7 @@
     border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: -2px; margin-right: 0.4rem;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .tag { font-size: 0.76rem; color: var(--muted); font-family: var(--font-ui); text-transform: none; letter-spacing: 0; font-weight: 500; }
+  .tag { font-size: 0.76rem; color: var(--muted); font-family: var(--font-ui); letter-spacing: 0; font-weight: 500; }
 
 
 
@@ -489,7 +485,7 @@
         <div class="compare">
           <div>
             <div class="compare-label"><span class="file-meta"><span class="file-name" id="fileName"></span><span>&middot;</span><span id="fileDims"></span><span>&middot;</span><span>Drag to Crop</span></span><button type="button" class="chip hidden" id="cropReset">Reset crop</button></div>
-            <div class="img-wrap original"><div id="origStage" style="position:relative; display:inline-block; line-height:0;"><img id="originalImg" alt="Original image"><div id="cropWindow" class="hidden" title="Drag to move, drag the handles to resize, double-click to reset"><i data-h="nw"></i><i data-h="n"></i><i data-h="ne"></i><i data-h="e"></i><i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i></div></div></div>
+            <div class="img-wrap original"><div style="position:relative; display:inline-block; line-height:0;"><img id="originalImg" alt="Original image"><div id="cropWindow" class="hidden" title="Drag to move, drag the handles to resize, double-click to reset"><i data-h="nw"></i><i data-h="n"></i><i data-h="ne"></i><i data-h="e"></i><i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i></div></div></div>
           </div>
           <div>
             <div class="compare-label"><span id="previewLabel">Matched</span></div>
@@ -545,7 +541,7 @@
       <fieldset class="divided">
         <legend>
           <span>Size (Blocks)</span>
-          <label class="row" style="margin:0; font-size:0.72rem; text-transform:none; letter-spacing:0; font-weight:500; color: var(--muted);">
+          <label class="row" style="margin:0; font-size:0.72rem; letter-spacing:0; font-weight:500; color: var(--muted);">
             <input type="checkbox" id="lockAspectCheck" checked> Lock ratio
           </label>
         </legend>
@@ -703,7 +699,7 @@ document.querySelectorAll('.mode-card').forEach(card => {
     card.classList.add('disabled');
     input.disabled = true; input.checked = false;
     card.title = 'Needs a Minecraft client jar (not found)';
-    card.querySelector('.mc-title').insertAdjacentHTML('beforeend', ' <span class="badge lock">needs jar</span>');
+    card.querySelector('.mc-title').insertAdjacentHTML('beforeend', ' <span class="badge">needs jar</span>');
   }
   input.addEventListener('change', () => { syncModeUi(); schedulePreview(0); });
 });

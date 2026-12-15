@@ -43,24 +43,6 @@ class PaletteEntry:
         return first + list(self.more_layers)
 
 
-# The 64x64 banner texture sheet also contains the (unrelated, un-dyed)
-# wooden pole and crossbar. Confirmed empirically: banner_base.png is pure
-# grayscale (R==G==B) only within x in [0,42), y in [0,41); the pole/crossbar
-# pixels start right outside that box and are brown, not gray. Every pattern
-# mask's opaque pixels stay inside the same box (checked against border,
-# gradient, small_stripes). Restrict to this box so pole color never leaks
-# into the averaged flag color.
-_FLAG_BBOX = (slice(0, 41), slice(0, 42))  # (y, x)
-
-
-def _channel_arrays(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
-    """Return (grayscale shading 0..255 float, alpha 0..1 float) arrays, cropped to the flag."""
-    arr = np.asarray(img, dtype=np.float64)[_FLAG_BBOX[0], _FLAG_BBOX[1]]
-    shading = arr[..., 0]  # R==G==B for these textures (grayscale cloth shading)
-    alpha = arr[..., 3] / 255.0
-    return shading, alpha
-
-
 def build_flat_palette(color_names: tuple[str, ...]) -> list[PaletteEntry]:
     return [PaletteEntry(rgb=DYE_COLORS[name], base_color=name) for name in color_names]
 
