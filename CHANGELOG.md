@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.3
+
+- "Color Mode" is now "Pattern Mode". Custom Colors is now Plain Banners (`--mode plain`), and All Dyes is gone: it was Plain Banners with every color picked. `--mode custom` and `--mode all` still work.
+- Colors to Use applies to every mode: Shape-Matched and Closest Average banners, extra pattern layers included, use only the picked dyes (`--colors` in the CLI). All 16 are picked by default.
+- Settings a mode can't use are now hidden instead of shown disabled.
+- Colors to Use starts collapsed; click it to pick colors. The Priority slider reads colors to edges, and the hints under Priority and Auto-align are gone.
+- The color and wood counters are gone, and the version line sits under the Export box instead of at the bottom of the page.
+- Color Fidelity is hidden, and ignored, with "Color range scaling" (formerly "Scale to colors"), which places every pixel by brightness and has no error to spread.
+- The web UI loads much faster: its pixel font is now a trimmed WOFF2 (566 KB down to 23 KB), the page's CSS and JavaScript are minified and the page is gzipped, and the logo is a lossless WebP. Lighthouse scores 100 in every category on desktop and mobile (mobile performance was 73).
+- `i2bs-web` now runs on port 32689 by default (was 5050). Pass `--port` to pick another.
+
 ## 1.1.2
 
 - Pattern Layers now defaults to 6.
