@@ -11,12 +11,12 @@
 <style>
   @font-face {
     font-family: "Monocraft";
-    src: url("{{ url_for('static', filename='fonts/Monocraft.ttf') }}") format("truetype");
+    src: url("{{ url_for('static', filename='fonts/Monocraft.woff2') }}") format("woff2");
     font-weight: 400; font-display: swap;
   }
   @font-face {
     font-family: "Monocraft";
-    src: url("{{ url_for('static', filename='fonts/Monocraft-Bold.ttf') }}") format("truetype");
+    src: url("{{ url_for('static', filename='fonts/Monocraft-Bold.woff2') }}") format("woff2");
     font-weight: 700; font-display: swap;
   }
   @font-face {
@@ -403,8 +403,8 @@
 <body>
 
 <header class="top">
-  <a class="brand" href="/" aria-label="i2bs home">
-    {% if has_logo %}<img class="logo" src="{{ url_for('theme_texture', name='logo') }}" alt="">
+  <a class="brand" href="/">
+    {% if has_logo %}<img class="logo" src="{{ url_for('theme_texture', name='logo') }}" alt="" width="{{ logo_size[0] }}" height="{{ logo_size[1] }}">
     {% else %}<svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
       <rect x="2" y="5" width="28" height="22" fill="#8a5a3b"/><rect x="4" y="7" width="24" height="18" fill="#2a1f19"/>
       <path d="M6 7h6v13l-3-2.5L6 20z" fill="#d98a5b"/><path d="M13 7h6v13l-3-2.5L13 20z" fill="#5fb59a"/>
@@ -479,7 +479,7 @@
       <div id="previewError" class="error hidden" role="alert"></div>
       <div id="structureWarning" class="warning hidden">This build exceeds the vanilla structure block's 48-block-per-axis limit. The .nbt file will still be written but a plain structure block can't load it &mdash; use .schem or .litematic, or lower the height</div>
 
-      <div id="previewPlaceholder" class="preview-empty" role="button" tabindex="0" aria-label="Choose an image to upload">
+      <div id="previewPlaceholder" class="preview-empty" role="button" tabindex="0">
         <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
         <h2>Drop Your Image Here</h2>
         <div class="dz-sub">or click to browse &middot; PNG, JPG, HEIC, WebP &middot; up to 25&nbsp;MB &middot; or paste</div>

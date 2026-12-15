@@ -261,6 +261,41 @@ def test_error_counts_every_pixel_not_just_the_average(client, no_jar):
     assert body["mean_error"] > 50  # plain banners can't show the stripes
 
 
-def test_detailed_is_the_old_name_for_color_mode():
+def test_old_mode_names():
     assert web._parse_settings({"mode": "detailed"})["mode"] == "color"
     assert web._parse_settings({"mode": "color"})["mode"] == "color"
+    custom = web._parse_settings({"mode": "custom", "colors": "red"})
+    assert (custom["mode"], custom["colors"]) == ("plain", ("red",))
+    every = web._parse_settings({"mode": "all", "colors": "red"})  # All Dyes: every color, whatever was picked
+    assert (every["mode"], len(every["colors"])) == ("plain", 16)
+
+
+def test_every_color_is_picked_by_default():
+    assert len(web._parse_settings({})["colors"]) == 16
+
+
+def test_color_range_scaling_ignores_fidelity(client):
+    token = _upload(client)
+    image = web._sessions[token]["image"]
+    grids = [web._make_grid(image, web._parse_settings(
+        {"mode": "plain", "colors": "red,white,black", "color_map": "scale", "fidelity": f, "height": 6}))[0]
+        for f in (0, 100)]
+    assert grids[0].entries == grids[1].entries
+
+
+def test_page_is_gzipped_when_the_browser_accepts_it(client):
+    import gzip
+    plain = client.get("/")
+    zipped = client.get("/", headers={"Accept-Encoding": "gzip, deflate, br"})
+    assert "Content-Encoding" not in plain.headers
+    assert zipped.headers["Content-Encoding"] == "gzip" and zipped.headers["Vary"] == "Accept-Encoding"
+    assert gzip.decompress(zipped.data) == plain.data and len(zipped.data) < len(plain.data) / 2
+
+
+def test_inline_css_and_js_are_minified(client):
+    page = client.get("/").get_data(as_text=True)
+    style = page.split("<style>")[1].split("</style>")[0]
+    script = page.split("<script>")[1].split("</script>")[0]
+    assert "\n  " not in style and "/*" not in style
+    assert "\n\n" not in script and "// " not in script.replace("https://", "").replace("http://", "")
+    assert "const JAR=" in script or "const JAR =" in script  # server-filled values survive

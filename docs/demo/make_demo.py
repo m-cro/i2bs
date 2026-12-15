@@ -26,7 +26,7 @@ from i2bs import cli
 from i2bs.colors import DYE_COLORS
 
 HERE = Path(__file__).resolve().parent
-FONT = HERE.parents[1] / "i2bs" / "static" / "fonts" / "Monocraft-Bold.ttf"
+FONT = HERE.parents[1] / "i2bs" / "static" / "fonts" / "Monocraft-Bold.woff2"
 SS = 3  # supersampling factor for smooth edges
 
 # Exact Minecraft dye colors, so flat areas convert without banding.

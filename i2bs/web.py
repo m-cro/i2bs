@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import io
 import logging
 import os
@@ -31,6 +32,8 @@ from PIL import Image
 from werkzeug.exceptions import HTTPException
 
 import numpy as np
+import rcssmin
+import rjsmin
 
 from . import __version__
 from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
@@ -61,6 +64,40 @@ log = logging.getLogger("i2bs")
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25MB upload cap
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+_INLINE_STYLE = re.compile(r"(<style>)(.*?)(</style>)", re.S)
+_INLINE_SCRIPT = re.compile(r"(<script>)(.*?)(</script>)", re.S)
+_minified: dict[str, str] = {}
+
+
+def _minify_page(html: str) -> str:
+    """Minify the page's inline CSS and JavaScript (cached: the page rarely changes between requests)."""
+    key = html
+    if key not in _minified:
+        out = _INLINE_STYLE.sub(lambda m: m[1] + rcssmin.cssmin(m[2]) + m[3], html)
+        out = _INLINE_SCRIPT.sub(lambda m: m[1] + rjsmin.jsmin(m[2]) + m[3], out)
+        if len(_minified) >= 8:
+            _minified.clear()
+        _minified[key] = out
+    return _minified[key]
+
+
+_COMPRESSIBLE = {"text/html", "text/css", "text/javascript", "application/javascript", "image/svg+xml"}
+
+
+@app.after_request
+def _compress(response: Response) -> Response:
+    """Gzip the page and other text assets (images, fonts and the preview JSON are left as they are)."""
+    if (response.mimetype not in _COMPRESSIBLE or response.direct_passthrough or response.status_code != 200
+            or "Content-Encoding" in response.headers or "gzip" not in request.headers.get("Accept-Encoding", "")):
+        return response
+    body = response.get_data()
+    if len(body) < 1024:
+        return response
+    response.set_data(gzip.compress(body, compresslevel=6))
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Vary"] = "Accept-Encoding"
+    return response
 
 
 class SettingsError(Exception):
@@ -363,17 +400,18 @@ def _hex(rgb):
 
 @app.route("/", methods=["GET"])
 def index():
-    return render_template(
+    return _minify_page(render_template(
         "index.html",
         jar=_jar_status(),
         has_logo=theme_assets.has_logo(),
+        logo_size=theme_assets.logo_size(),
         version=__version__,
         wood_variants=WOOD_VARIANTS,
         dye_hexes=[_hex(c) for c in DYE_COLORS.values()],
         default_colors=list(DYE_COLORS),
         dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
-    )
+    ))
 
 
 @app.route("/theme-tex/<name>")
@@ -382,7 +420,8 @@ def theme_texture(name):
     data = theme_assets.get(name)
     if data is None:
         return jsonify(error="Not available."), 404
-    return Response(data, mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    mimetype = "image/webp" if data[8:12] == b"WEBP" else "image/png"
+    return Response(data, mimetype=mimetype, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.route("/api/status", methods=["GET"])

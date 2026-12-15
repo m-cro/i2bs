@@ -210,7 +210,8 @@ def _sized(img: Image.Image | None, height: int, square: bool = False) -> Image.
 
 
 def get(name: str) -> bytes | None:
-    """PNG bytes for an allowed image, or None for an unknown name (or the logo without a jar)."""
+    """Image bytes (PNG; the logo is WebP) for an allowed name, or None for an unknown name
+    (or the logo without a jar)."""
     if name not in ALLOWED:
         return None
     if name not in _cache:
@@ -224,7 +225,10 @@ def get(name: str) -> bytes | None:
             _cache[name] = None
         else:
             buf = io.BytesIO()
-            img.save(buf, format="PNG", optimize=True)
+            if name == "logo":  # lossless WebP: the same pixels in about half the bytes
+                img.save(buf, format="WEBP", lossless=True, quality=100, method=6)
+            else:
+                img.save(buf, format="PNG", optimize=True)
             _cache[name] = buf.getvalue()
     return _cache[name]
 
@@ -232,3 +236,12 @@ def get(name: str) -> bytes | None:
 def has_logo() -> bool:
     """Whether the rendered shelf logo is available (a jar with shelf and banner textures)."""
     return get("logo") is not None
+
+
+def logo_size() -> tuple[int, int] | None:
+    """The logo's size on the page in CSS pixels (it's drawn at twice that), or None without one."""
+    data = get("logo")
+    if data is None:
+        return None
+    with Image.open(io.BytesIO(data)) as img:
+        return round(img.width / 2), round(img.height / 2)
