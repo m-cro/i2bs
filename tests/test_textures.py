@@ -93,3 +93,86 @@ def test_not_a_jar(tmp_path):
     zipfile.ZipFile(empty, "w").close()
     with pytest.raises(FileNotFoundError, match="banner textures"):
         BannerTextures(empty)
+
+
+@pytest.fixture()
+def two_pattern_jar(tmp_path):
+    base = Image.new("RGBA", (64, 64), (230, 230, 230, 255))
+    stripe = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    half = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    for y in range(1, 41):
+        for x in range(13, 15):  # a thin stripe in the right half
+            stripe.putpixel((x, y), (255, 255, 255, 255))
+        for x in range(1, 11):
+            half.putpixel((x, y), (255, 255, 255, 255))
+    path = tmp_path / "client.jar"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(f"{BANNER_TEXTURE_DIR}/banner_base.png", _png(base))
+        z.writestr(f"{BANNER_TEXTURE_DIR}/stripe_center.png", _png(stripe))
+        z.writestr(f"{BANNER_TEXTURE_DIR}/half_vertical.png", _png(half))
+    return path
+
+
+def test_extra_layers_reproduce_a_stacked_banner(two_pattern_jar):
+    from i2bs.palette import PaletteEntry, flat_tile
+
+    bank = build_shape_bank(BannerTextures(two_pattern_jar))
+    # A banner no single pattern can make: a blue left half and a thin red stripe.
+    target = PaletteEntry(rgb=(0, 0, 0), base_color="white", pattern="half_vertical", pattern_color="blue",
+                          more_layers=(("stripe_center", "red"),))
+    tile = flat_tile(target, bank.pattern_alpha)
+    img = Image.fromarray(np.tile(tile, (2, 3, 1)))  # 1 block wide (3 banners) x 2 tall
+
+    one = image_to_slot_grid(img, 2, None, shape_bank=bank, blocks_wide=1)
+    assert all(not e.more_layers for row in one.entries for e in row)
+    two = image_to_slot_grid(img, 2, None, shape_bank=bank, blocks_wide=1, max_layers=2)
+    assert two.mean_error < 1 < one.mean_error
+    assert {(e.base_color, tuple(e.layers)) for row in two.entries for e in row} == {
+        ("white", (("half_vertical", "blue"), ("stripe_center", "red")))}
+    # the drawn tiles are the real composite of every layer
+    assert np.array_equal(two.shape_tiles[0, 0], tile)
+
+
+def test_layers_never_exceed_the_limit(fake_jar):
+    bank = build_shape_bank(BannerTextures(fake_jar))
+    for n in (1, 2, 3):
+        grid = image_to_slot_grid(_image(), 2, None, shape_bank=bank, max_layers=n)
+        assert max(len(e.layers) for row in grid.entries for e in row) <= n
+
+
+def test_cli_layers_flag(fake_jar, tmp_path):
+    src = tmp_path / "in.png"
+    _image().save(src)
+    out = tmp_path / "art"
+    assert cli.main([str(src), str(out), "--height", "2", "--assets", str(fake_jar), "--layers", "3", "--format", "nbt"]) == 0
+    with pytest.raises(SystemExit):
+        cli.main([str(src), str(out), "--height", "2", "--layers", "7"])
+
+
+def test_color_mode_layers_bring_the_average_color_closer(two_pattern_jar):
+    from i2bs.palette import build_detailed_palette, dedupe_by_color, pattern_alphas
+
+    tex = BannerTextures(two_pattern_jar)
+    palette, alpha = dedupe_by_color(build_detailed_palette(tex)), pattern_alphas(tex)
+    target = np.array([122, 130, 183])  # a lavender no single-pattern banner gets close to
+    img = Image.new("RGB", (30, 20), tuple(int(v) for v in target))
+
+    def miss(grid):
+        return max(np.linalg.norm(np.array(e.rgb) - target) for row in grid.entries for e in row)
+
+    one = image_to_slot_grid(img, 1, palette, blocks_wide=1, pattern_alpha=alpha)
+    three = image_to_slot_grid(img, 1, palette, blocks_wide=1, pattern_alpha=alpha, max_layers=3)
+    assert miss(three) < miss(one) - 5
+    layers = [len(e.layers) for row in three.entries for e in row]
+    assert max(layers) <= 3 and max(layers) > 1
+    dithered = image_to_slot_grid(img, 1, palette, blocks_wide=1, pattern_alpha=alpha, max_layers=3, dither_strength=1)
+    assert max(len(e.layers) for row in dithered.entries for e in row) <= 3
+
+
+def test_cli_color_mode_and_old_detailed_name(fake_jar, tmp_path):
+    src = tmp_path / "in.png"
+    _image().save(src)
+    for mode in ("color", "detailed"):
+        out = tmp_path / mode
+        assert cli.main([str(src), str(out), "--height", "2", "--mode", mode, "--assets", str(fake_jar), "--format", "nbt"]) == 0
+        assert out.with_suffix(".nbt").is_file()

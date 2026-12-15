@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.1.2
+
+- Pattern Layers now defaults to 6.
+- "Detailed" mode is now called Closest Average (`--mode color`; `--mode detailed` still works), and it can stack pattern layers too. Its layers are picked for the closest average color, where Shape-Matched picks them for the image's edges.
+- Closest Average banner colors are now worked out from the same flat rendering as Shape-Matched and the error measure, so they agree (they differed by up to ~15 color units).
+- A pattern is never stacked twice on one banner. A second copy covers exactly the same pixels as the first, so it was a wasted dye and loom step.
+- Mode cards are in title case with new descriptions. The hint below the preview that suggested switching modes, and the hint under Pattern Layers, are gone.
+- Removed the Clean fills option (`--plain-fills` in the CLI). It changed nothing on most images, and on smooth gradients it made the result banded and more than doubled the error.
+
+## 1.1.1
+
+- Shape-matched builds can stack up to 6 pattern layers per banner (the loom's limit): the new Pattern Layers slider in the web UI, or `--layers` in the CLI. Extra layers go only where they follow the image's edges more closely; the default is 1.
+- The average error now means the same thing in every mode: how far the finished banners, patterns included, are from the image, pixel by pixel. Detailed and All dyes used to compare only each banner's average color, which made them look far better than they are; their numbers are higher now.
+
+## 1.1.0
+
+- New look for the web UI: a single night-sky design, with the moon and drifting clouds drawn from the game's own textures in your Minecraft install. The theme switcher is gone.
+- New logo and browser-tab icon: a 3D birch shelf holding three night-sky banners, rendered from your Minecraft install (a drawn logo is used without one).
+- The image drop area now lives in the Preview panel; the separate Image panel is gone. The file name and size show above the original image, with a Change image button.
+- Mixed wood shows which of the selected woods the image actually uses, on the wood swatches themselves.
+- Settings a color mode doesn't use are shown as off (unchecked, or at their minimum) as well as disabled, and come back when you switch to a mode that uses them.
+- Headings and labels are in title case; "Lock aspect" is now "Lock ratio".
+
+## 1.0.3
+
+- Opens HEIC/HEIF photos (iPhone default format), in both the CLI and the web UI.
+- Photos are turned upright using their EXIF orientation.
+
 ## 0.1.0 (2026-12-14)
 
 First public release.

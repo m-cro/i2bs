@@ -19,7 +19,11 @@ from PIL import Image
 
 from .assets import BannerTextures
 from .colors import WOOD_COLORS
-from .palette import PATCH_H, PATCH_W, TILE_H, TILE_W, PaletteEntry, ShapeBank, palette_rgb_matrix, render_entry_tile
+from .colors import DYE_COLORS
+from .palette import (
+    MAX_LAYERS, PATCH_H, PATCH_W, TILE_H, TILE_W, PaletteEntry, ShapeBank, flat_face, flat_tile, palette_rgb_matrix,
+    render_entry_tile,
+)
 
 SLOTS_PER_BLOCK_WIDTH = 3
 
@@ -36,7 +40,7 @@ class SlotGrid:
     # how well the chosen palette covers the image's colors, independent of
     # dithering's perceptual-averaging trick. High values mean the palette
     # (mode) is a poor fit for this image, e.g. a muted/dark image matched
-    # against the 16 plain dye colors -- try "detailed" mode or --dither.
+    # against the 16 plain dye colors -- try "color" mode or --color-fidelity.
     # (In shape mode: RMS per-pixel distance between each source patch and the
     # chosen banner's rendered patch, on the same 0..441 scale.)
     mean_error: float
@@ -167,9 +171,22 @@ def _nearest_indices(
     return (out, best_dist) if with_dist else out
 
 
+def _nearest_k(pixels: np.ndarray, palette_matrix: np.ndarray, k: int, chunk: int = 2000) -> np.ndarray:
+    """(N, k) indices of the k nearest palette colors to each pixel (unordered)."""
+    k = min(k, len(palette_matrix))
+    out = np.empty((len(pixels), k), dtype=np.int64)
+    pal_sq = np.sum(palette_matrix ** 2, axis=1)
+    for start in range(0, len(pixels), chunk):
+        block = pixels[start:start + chunk]
+        d = pal_sq[None, :] - 2.0 * (block @ palette_matrix.T)
+        out[start:start + chunk] = np.argpartition(d, k - 1, axis=1)[:, :k]
+    return out
+
+
 def _dither_indices(
-    pixels: np.ndarray, width: int, height: int, palette_matrix: np.ndarray, strength: float = 1.0
-) -> np.ndarray:
+    pixels: np.ndarray, width: int, height: int, palette_matrix: np.ndarray, strength: float = 1.0,
+    layering: "_AverageLayers | None" = None,
+):
     """Floyd-Steinberg error diffusion against an arbitrary-size palette.
 
     `strength` (0..1) scales how much quantization error gets passed to
@@ -179,16 +196,26 @@ def _dither_indices(
     fidelity" in the UI controls: more dithering trades a flatter, more
     banded look for colors that average out closer to the original over a
     region, at the cost of visible speckle texture.
+
+    With `layering`, each pick also gets its extra pattern layers before its
+    error is passed on, and the result is (indices, per-slot (start, layers)
+    picks); without it, just the indices.
     """
     work = pixels.reshape(height, width, 3).astype(np.float64).copy()
     out = np.empty((height, width), dtype=np.int64)
+    picks = [None] * (width * height)
     for y in range(height):
         row_dir = range(width) if y % 2 == 0 else range(width - 1, -1, -1)
         for x in row_dir:
             old = work[y, x]
             idx = _nearest_indices(old[None, :], palette_matrix)[0]
             out[y, x] = idx
-            err = (old - palette_matrix[idx]) * strength
+            if layering is None:
+                err = (old - palette_matrix[idx]) * strength
+            else:
+                pick = layering.refine(old[None, :], np.array([[idx]]))[0]
+                picks[y * width + x] = pick
+                err = (old - layering.average(*pick)) * strength
             step = 1 if y % 2 == 0 else -1
             nx = x + step
             if 0 <= nx < width:
@@ -199,7 +226,7 @@ def _dither_indices(
                 work[y + 1, x] += err * (5 / 16)
                 if 0 <= nx < width:
                     work[y + 1, nx] += err * (1 / 16)
-    return out
+    return out if layering is None else (out, picks)
 
 
 # Resampling filters blended to make the color/edge priority slider.
@@ -273,15 +300,20 @@ def image_to_slot_grid(
     auto_align: bool = False,
     crop_offset: tuple[float, float] = (0.5, 0.5),
     crop_rect: tuple[float, float, float, float] | None = None,
-    plain_fills: bool = False,
     color_map: str = "nearest",
     wood_faces: dict[str, np.ndarray] | None = None,
+    max_layers: int = 1,
+    pattern_alpha: dict[str, np.ndarray] | None = None,
 ) -> SlotGrid:
     """`color_map` ("nearest" or "scale", flat palettes only): "nearest" snaps each
     pixel to the closest palette color; "scale" stretches the image's brightness
-    range across the palette ordered dark to light (see _scale_to_palette), and
-    `mean_error` then measures distance to that scaled target, not to the
-    original pixels.
+    range across the palette ordered dark to light (see _scale_to_palette).
+
+    `mean_error` is the same measure in every mode (see wall_error): how far the
+    finished banners, patterns and all, are from the image, pixel by pixel.
+    Patterned banners from a flat palette ("color" mode) need `pattern_alpha`
+    (palette.pattern_alphas) to be drawn for it; without it they count as their
+    average color.
 
     `auto_crop` trims thin frames/padding around the image; `auto_align`
     center-crops it to a whole number of source pixels per banner cell (see
@@ -291,8 +323,10 @@ def image_to_slot_grid(
     If `shape_bank` is given, `palette` is ignored and each slot instead gets
     the banner whose rendered appearance best matches that slot's patch of
     the source image (see _shape_grid). Dithering doesn't apply there.
-    `plain_fills` (shape mode only) gives regions without edges one steady
-    color from quiet banners (plain dyes / thin borders) instead of stripes.
+    `max_layers` (1..MAX_LAYERS) lets a banner stack that many pattern layers
+    where the extra layers bring it closer to the image: in shape mode closer
+    pixel by pixel (following edges), and with a patterned flat palette
+    (closest-average mode, which also needs `pattern_alpha`) closer in average color.
 
     `wood_faces` (wood name -> shelf_face) turns on mixed wood: each block gets
     whichever of those woods best matches the image where its frame shows
@@ -328,9 +362,10 @@ def image_to_slot_grid(
 
     if shape_bank is not None:
         grid = _shape_grid(
-            rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, plain_fills,
+            rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers,
         )
         grid.crop_box, grid.crop_slack = crop_box, crop_slack
+        grid.mean_error = wall_error(grid.shape_tiles, rgb_image)
         if wood_faces:
             grid.woods = _pick_woods(rgb_image, block_cols, block_rows, wood_faces)
         return grid
@@ -340,87 +375,242 @@ def image_to_slot_grid(
     palette_matrix = palette_rgb_matrix(palette)
     if color_map == "scale":
         pixels, flat_idx = _scale_to_palette(pixels, palette_matrix)
-        flat_dist_sq = np.sum((pixels - palette_matrix[flat_idx]) ** 2, axis=1)
     else:
-        flat_idx, flat_dist_sq = _nearest_indices(pixels, palette_matrix, with_dist=True)
-    mean_error = float(np.sqrt(np.mean(flat_dist_sq)))
+        flat_idx = _nearest_indices(pixels, palette_matrix)
 
     dither_strength = max(0.0, min(1.0, dither_strength))
+    layering = None
+    if max_layers > 1 and pattern_alpha and any(e.layers for e in palette):
+        layering = _AverageLayers(palette, pattern_alpha, max_layers)
     if dither_strength > 0:
-        idx_grid = _dither_indices(pixels, slot_cols, block_rows, palette_matrix, strength=dither_strength)
+        result = _dither_indices(pixels, slot_cols, block_rows, palette_matrix, strength=dither_strength,
+                                 layering=layering)
+        idx_grid, picks = result if layering is not None else (result, None)
     else:
         idx_grid = flat_idx.reshape(block_rows, slot_cols)
+        picks = None
+        if layering is not None:
+            starts = _nearest_k(pixels, palette_matrix, _LAYER_STARTS)
+            picks = layering.refine(pixels, starts)
 
-    entries = [[palette[i] for i in row] for row in idx_grid]
+    if picks is None:
+        entries = [[palette[i] for i in row] for row in idx_grid]
+        used = sorted(set(idx_grid.reshape(-1).tolist()))
+        tile_of = {i: _flat_palette_tile(palette[i], pattern_alpha) for i in used}
+        tiles = np.stack([np.stack([tile_of[i] for i in row]) for row in idx_grid.tolist()])
+    else:
+        made = [layering.entry(start, added) for start, added in picks]
+        entries = [[made[r * slot_cols + c][0] for c in range(slot_cols)] for r in range(block_rows)]
+        tiles = np.stack([np.stack([made[r * slot_cols + c][1] for c in range(slot_cols)]) for r in range(block_rows)])
     return SlotGrid(
-        block_rows=block_rows, block_cols=block_cols, entries=entries, mean_error=mean_error,
+        block_rows=block_rows, block_cols=block_cols, entries=entries, mean_error=wall_error(tiles, rgb_image),
         crop_box=crop_box, crop_slack=crop_slack,
         woods=_pick_woods(rgb_image, block_cols, block_rows, wood_faces) if wood_faces else None,
     )
 
 
-# A slot is "flat" (a fill, not an edge) when its source patch deviates from
-# its own mean by less than this RMS (0..255 scale) at full smoothing; the
-# threshold scales up with the smoothing amount. Text strokes, logo borders
-# and anything else with real contrast sit far above it (tens of levels), while
-# gradients and JPEG/resampling noise sit below.
-_FLAT_STD_MAX = 14.0
-# Flat neighbors are blended together only if their mean colors are within
-# this distance (0..441), so a fill never bleeds across a color boundary.
-_FLAT_MERGE_DIST = 28.0
-_SMOOTH_RADIUS = 2  # slots; flat-region averaging window is (2r+1)^2
+def _flat_palette_tile(entry: PaletteEntry, pattern_alpha: dict[str, np.ndarray] | None) -> np.ndarray:
+    if entry.layers and pattern_alpha and all(p in pattern_alpha for p, _ in entry.layers):
+        return flat_tile(entry, pattern_alpha)
+    return np.broadcast_to(np.array(entry.rgb, dtype=np.uint8), (TILE_H, TILE_W, 3))
 
 
-def _smooth_fills(big: np.ndarray, block_rows: int, slot_cols: int, amount: float):
-    """Flatten edge-free slots while leaving edge slots untouched.
-
-    Returns (new `big`, flat_mask[block_rows, slot_cols]). Each flat slot's
-    patch is replaced with a constant: the mean color of nearby flat slots
-    that are close in color (a bilateral filter at slot granularity), so a
-    gradient or noisy fill collapses to one steady color rather than a
-    different near-miss banner per slot. Edge slots keep full per-pixel
-    detail so text and outlines are matched exactly.
-    """
-    ph, pw = PATCH_H, PATCH_W
-    patches = big.reshape(block_rows, ph, slot_cols, pw, 3).transpose(0, 2, 1, 3, 4)  # (R,C,ph,pw,3)
-    mean = patches.mean(axis=(2, 3))                                                  # (R,C,3)
-    std = np.sqrt(((patches - mean[:, :, None, None, :]) ** 2).mean(axis=(2, 3, 4)))  # (R,C)
-    flat = std < _FLAT_STD_MAX * amount
-
-    # An edge in a neighboring slot can leak a sliver into this one's patch
-    # edge without raising its std much; require the 4-neighbors' std to be
-    # low too before smoothing, so the slot next to a stroke stays exact.
-    calm_nb = np.pad(flat, 1, constant_values=True)
-    flat &= calm_nb[:-2, 1:-1] & calm_nb[2:, 1:-1] & calm_nb[1:-1, :-2] & calm_nb[1:-1, 2:]
-
-    r = _SMOOTH_RADIUS
-    pad_mean = np.pad(mean, ((r, r), (r, r), (0, 0)), mode="edge")
-    pad_flat = np.pad(flat, r, constant_values=False)
-    acc = np.zeros_like(mean)
-    cnt = np.zeros(mean.shape[:2])
-    for dy in range(2 * r + 1):
-        for dx in range(2 * r + 1):
-            nm = pad_mean[dy:dy + block_rows, dx:dx + slot_cols]
-            nf = pad_flat[dy:dy + block_rows, dx:dx + slot_cols]
-            ok = nf & (np.sqrt(((nm - mean) ** 2).sum(axis=2)) < _FLAT_MERGE_DIST * (0.5 + amount))
-            acc += nm * ok[..., None]
-            cnt += ok
-    smooth = np.where(flat[..., None], acc / np.maximum(cnt, 1)[..., None], mean)
-
-    out = patches.copy()
-    out[flat] = smooth[flat][:, None, None, :]
-    out = out.transpose(0, 2, 1, 3, 4).reshape(block_rows * ph, slot_cols * pw, 3)
-    return out.astype(big.dtype, copy=False), flat
+def wall_error(tiles: np.ndarray, rgb_image: Image.Image) -> float:
+    """How far the finished banners are from the image: RMS color distance (0..441) per pixel,
+    comparing each banner's front (tiles: (rows, slot_cols, TILE_H, TILE_W, 3), drawn the way
+    the shape bank draws them) with the area-averaged image at the same resolution. The same
+    measure for every mode and setting, so their numbers can be compared."""
+    rows, cols = tiles.shape[:2]
+    target = np.asarray(rgb_image.resize((cols * TILE_W, rows * TILE_H), _COLOR_FILTER), dtype=np.float64)
+    wall = tiles.transpose(0, 2, 1, 3, 4).reshape(target.shape).astype(np.float64)
+    return float(np.sqrt(((target - wall) ** 2).sum(axis=2).mean()))
 
 
-# Edge-vs-fill strictness for clean fills: a slot is a fill when its patch
-# deviates from its own mean by less than _FLAT_STD_MAX * this (see _smooth_fills).
-_FILL_STRENGTH = 0.4
+# An extra pattern layer is kept only if it cuts that banner's squared error by at least this
+# fraction and by at least _LAYER_MIN_GAIN per pixel (so near-invisible layers that only cost
+# dye and loom steps are skipped).
+_LAYER_MIN_RATIO = 0.03
+_LAYER_MIN_GAIN = 16.0
+# Layers are stacked onto each slot's few best single-layer banners, not just the best one:
+# the best start for a stacked banner often isn't the best banner on its own.
+_LAYER_STARTS = 6
+
+
+def _stack_layers(
+    target: np.ndarray, current: np.ndarray, alphas: np.ndarray, budget: np.ndarray, used: np.ndarray,
+) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
+    """Greedily stack up to `extra` pattern layers on each banner.
+
+    `target`, `current`: (S, px, 3) source patches and the banners chosen so far;
+    `alphas`: (K, px) coverage of each pattern at tile resolution. Each round tries
+    every pattern in every dye on top of each banner, in closed form: for a layer
+    of coverage a and color p, the new banner is C + a (p - C), so its squared
+    error against T expands into sums of a, a^2 against R = T - C and C, which are
+    a few matrix products for all K x 16 options at once. `budget` (S,) caps the
+    layers added to each banner. `used` (S, K) marks the patterns already on each
+    banner: a pattern is never stacked twice, since a later copy covers exactly the
+    same pixels and makes the earlier one pointless (and at this reduced resolution
+    a repeat can look like a small gain that isn't real). Returns (new banners,
+    added (pattern index, dye index) layers per slot)."""
+    dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
+    dye_sq = (dye ** 2).sum(axis=1)
+    a_sum2 = (alphas ** 2).sum(axis=1)
+    alphas2 = alphas ** 2
+    C = current.astype(np.float64)
+    added: list[list[tuple[int, int]]] = [[] for _ in range(len(C))]
+    px = C.shape[1]
+    # A layer can't remove more error than there is, so banners already this close are done.
+    active = np.flatnonzero(((target - C) ** 2).sum(axis=(1, 2)) > _LAYER_MIN_GAIN * px)
+    for round_ in range(int(budget.max(initial=0))):
+        active = active[budget[active] > round_]
+        if not len(active):
+            break
+        Ca, T = C[active], target[active]
+        n = len(active)
+        R = T - Ca
+        err = (R ** 2).sum(axis=(1, 2))
+        # per-channel sums over pixels as plain matrix products (much faster than einsum)
+        aR = (R.transpose(0, 2, 1).reshape(n * 3, px) @ alphas.T).reshape(n, 3, -1)      # (n, 3, K)
+        a2C = (Ca.transpose(0, 2, 1).reshape(n * 3, px) @ alphas2.T).reshape(n, 3, -1)   # (n, 3, K)
+        aRC = (R * Ca).sum(axis=2) @ alphas.T                                          # (n, K)
+        a2CC = (Ca ** 2).sum(axis=2) @ alphas2.T                                       # (n, K)
+        new = (err[:, None, None]
+               - 2 * (np.einsum("nzk,cz->nkc", aR, dye) - aRC[:, :, None])
+               + dye_sq[None, None, :] * a_sum2[None, :, None]
+               - 2 * np.einsum("nzk,cz->nkc", a2C, dye) + a2CC[:, :, None])        # (n, K, 16)
+        new[used[active]] = np.inf
+        flat = new.reshape(n, -1)
+        best = flat.argmin(axis=1)
+        gain = err - flat[np.arange(len(active)), best]
+        keep = (gain > _LAYER_MIN_RATIO * err) & (gain > _LAYER_MIN_GAIN * px)
+        k, c = np.divmod(best[keep], 16)
+        rows = active[keep]
+        a = alphas[k][:, :, None]
+        C[rows] = C[rows] * (1 - a) + dye[c][:, None, :] * a
+        used[rows, k] = True
+        for r, kk, cc in zip(rows, k, c):
+            added[r].append((int(kk), int(cc)))
+        active = rows
+    return C, added
+
+
+# Closest average: an extra layer must move the banner's average color at least this far
+# (0..441) toward the image, so layers that change nothing visible aren't added.
+_AVG_LAYER_MIN_GAIN = 1.5
+
+
+class _AverageLayers:
+    """Closest-average mode's extra pattern layers: stacked to bring each banner's
+    *average* color closer to its target (where shape-matched mode follows edges).
+
+    For a banner C (its front, per pixel) and a layer of coverage a in dye p, the new
+    average is mean(C) - mean(a C) + p mean(a), so every pattern x dye option for
+    every banner is a couple of matrix products per round. Only averages are needed,
+    so this works on the full-resolution banner front and is exact. A pattern is
+    never stacked twice on one banner (the later copy would just hide the earlier)."""
+
+    def __init__(self, palette: list[PaletteEntry], pattern_alpha: dict[str, np.ndarray], max_layers: int):
+        self.palette, self.pattern_alpha = palette, pattern_alpha
+        self.max_layers = min(max_layers, MAX_LAYERS)
+        self.names = list(pattern_alpha)
+        self.index = {n: i for i, n in enumerate(self.names)}
+        self.alphas = np.stack([pattern_alpha[n].reshape(-1) for n in self.names])   # (K, px) full resolution
+        self.coverage = self.alphas.mean(axis=1)              # (K,)
+        self.dyes = list(DYE_COLORS)
+        self.dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
+        self._tiles: dict[int, np.ndarray] = {}
+        self._made: dict[tuple, tuple[PaletteEntry, np.ndarray]] = {}
+
+    def _tile(self, i: int) -> np.ndarray:
+        if i not in self._tiles:
+            entry = self.palette[i]
+            if entry.layers:
+                self._tiles[i] = flat_face(entry, self.pattern_alpha).reshape(-1, 3)
+            else:
+                self._tiles[i] = np.broadcast_to(np.array(entry.rgb, dtype=np.float64), (self.alphas.shape[1], 3))
+        return self._tiles[i]  # (px, 3) full-resolution front
+
+    def refine(self, targets: np.ndarray, starts: np.ndarray, chunk: int = 1500) -> list[tuple[int, list]]:
+        """targets (S, 3); starts (S, M) palette indices to try stacking on. Returns per slot
+        (chosen start, [(pattern index, dye index), ...] layers added)."""
+        S, M = starts.shape
+        # Banners already within the minimum gain of their target can't take a layer worth
+        # adding: settle those right away (closest start, no layers) and only stack on the rest.
+        start_rgb = np.array([[self.palette[i].rgb for i in row] for row in starts], dtype=np.float64)  # (S, M, 3)
+        start_d = np.sqrt(((start_rgb - targets[:, None, :]) ** 2).sum(axis=2))
+        closest = start_d.argmin(axis=1)
+        result = [(int(starts[s, closest[s]]), []) for s in range(S)]
+        todo = np.flatnonzero(start_d[np.arange(S), closest] >= _AVG_LAYER_MIN_GAIN)
+        if not len(todo):
+            return result
+        targets, starts = targets[todo], starts[todo]
+        S = len(todo)
+        flat_starts = starts.reshape(-1)
+        target = np.repeat(targets.astype(np.float64), M, axis=0)
+        budget = self.max_layers - np.array([len(self.palette[i].layers) for i in flat_starts])
+        C = np.stack([self._tile(i) for i in flat_starts])    # (V, px, 3)
+        avg = C.mean(axis=1)
+        used = np.zeros((len(C), len(self.names)), dtype=bool)
+        for v, i in enumerate(flat_starts):
+            for pat, _ in self.palette[i].layers:
+                used[v, self.index[pat]] = True
+        added: list[list[tuple[int, int]]] = [[] for _ in range(len(C))]
+        px = C.shape[1]
+        active = np.arange(len(C))
+        for round_ in range(int(budget.max(initial=0))):
+            active = active[budget[active] > round_]
+            kept = []
+            for lo in range(0, len(active), chunk):
+                idx = active[lo:lo + chunk]
+                n = len(idx)
+                aC = (C[idx].transpose(0, 2, 1).reshape(n * 3, px) @ self.alphas.T).reshape(n, 3, -1) / px
+                new = (avg[idx][:, None, None, :] - aC.transpose(0, 2, 1)[:, :, None, :]
+                       + self.coverage[None, :, None, None] * self.dye[None, None, :, :])   # (n, K, 16, 3)
+                dist = np.sqrt(((new - target[idx][:, None, None, :]) ** 2).sum(axis=3))
+                dist[used[idx]] = np.inf
+                dist = dist.reshape(n, -1)
+                best = dist.argmin(axis=1)
+                cur = np.sqrt(((avg[idx] - target[idx]) ** 2).sum(axis=1))
+                ok = cur - dist[np.arange(n), best] >= _AVG_LAYER_MIN_GAIN
+                for v, b in zip(idx[ok], best[ok]):
+                    k, c = divmod(int(b), 16)
+                    a = self.alphas[k][:, None]
+                    C[v] = C[v] * (1 - a) + self.dye[c] * a
+                    avg[v] = C[v].mean(axis=0)
+                    used[v, k] = True
+                    added[v].append((k, c))
+                kept.append(idx[ok])
+            active = np.concatenate(kept) if kept else active[:0]
+            if not len(active):
+                break
+        final = np.sqrt(((avg - target) ** 2).sum(axis=1)).reshape(S, M)
+        pick = final.argmin(axis=1)
+        for j, s in enumerate(todo):
+            result[s] = (int(starts[j, pick[j]]), added[j * M + pick[j]])
+        return result
+
+    def entry(self, start: int, added: list) -> tuple[PaletteEntry, np.ndarray]:
+        """The palette entry (with its extra layers) and its tile for a refine() pick."""
+        base = self.palette[start]
+        if not added:
+            return base, _flat_palette_tile(base, self.pattern_alpha)
+        layers = base.layers + [(self.names[k], self.dyes[c]) for k, c in added]
+        key = (base.base_color, tuple(layers))
+        if key not in self._made:
+            e = PaletteEntry(rgb=(0, 0, 0), base_color=base.base_color, pattern=layers[0][0],
+                             pattern_color=layers[0][1], more_layers=tuple(layers[1:]))
+            tile = flat_tile(e, self.pattern_alpha)
+            rgb = tuple(int(v) for v in tile.reshape(-1, 3).mean(axis=0).round())
+            self._made[key] = (PaletteEntry(**{**e.__dict__, "rgb": rgb}), tile)
+        return self._made[key]
+
+    def average(self, start: int, added: list) -> np.ndarray:
+        return np.asarray(self.entry(start, added)[0].rgb, dtype=np.float64)
 
 
 def _shape_grid(
     rgb_image: Image.Image, bank: ShapeBank, block_cols: int, block_rows: int, slot_cols: int,
-    edge_amount: float, plain_fills: bool = False,
+    edge_amount: float, max_layers: int = 1,
 ) -> SlotGrid:
     """Match each slot's patch of the source image to the banner that looks most like it.
 
@@ -435,50 +625,74 @@ def _shape_grid(
     cand, tiles = bank.patches, bank.tiles
     cand_sq = np.einsum("nd,nd->n", cand, cand)
 
-    flat_mask = None
-    if plain_fills:
-        if edge_amount > 0:
-            # Priority (edge sampling) is for text and outlines; fills should
-            # keep their true area-averaged color. Classify and flatten fills
-            # on the color-sampled image, then keep the edge-sampled pixels
-            # only for the slots that turned out to be edges.
-            color = _resize_blended(rgb_image, size, 0.0).astype(np.float32)
-            smoothed, flat_mask = _smooth_fills(color, block_rows, slot_cols, _FILL_STRENGTH)
-            flat_px = np.repeat(np.repeat(flat_mask, PATCH_H, axis=0), PATCH_W, axis=1)[..., None]
-            big = np.where(flat_px, smoothed, big)
-        else:
-            big, flat_mask = _smooth_fills(big, block_rows, slot_cols, _FILL_STRENGTH)
-        cand_mean = cand.reshape(len(cand), -1, 3).mean(axis=1)
-        quiet = np.array([e.pattern in (None, "border") for e in bank.entries])
+    extra = max(0, min(max_layers, MAX_LAYERS) - 1) if bank.pattern_alpha else 0
+    if extra:
+        layer_names = list(bank.pattern_alpha)
+        layer_alphas = np.stack([
+            bank.pattern_alpha[n].reshape(TILE_H, 2, TILE_W, 2).mean(axis=(1, 3)).reshape(-1) for n in layer_names
+        ])
+        dye_names = list(DYE_COLORS)
+        stacked: dict[tuple, tuple[PaletteEntry, np.ndarray]] = {}
+        start_layers = np.array([len(e.layers) for e in bank.entries])
+        layer_index = {n: i for i, n in enumerate(layer_names)}
+        start_used = np.zeros((len(bank.entries), len(layer_names)), dtype=bool)
+        for i, e in enumerate(bank.entries):
+            for pat, _ in e.layers:
+                start_used[i, layer_index[pat]] = True
+        max_layers = min(max_layers, MAX_LAYERS)
+    entries: list[list[PaletteEntry]] = []
+    tile_rows: list[np.ndarray] = []
 
     # One band of slots (a single row) at a time keeps the (slots x candidates)
     # distance matrix small even for big builds.
     idx_grid = np.empty((block_rows, slot_cols), dtype=np.int64)
-    total_sq = 0.0
     arange = np.arange(slot_cols)
     for r in range(block_rows):
         band = big[r * PATCH_H:(r + 1) * PATCH_H]
         src = band.reshape(PATCH_H, slot_cols, PATCH_W, 3).transpose(1, 0, 2, 3).reshape(slot_cols, -1)
         d = np.einsum("nd,nd->n", src, src)[:, None] + cand_sq[None, :] - 2.0 * (src @ cand.T)
         best = d.argmin(axis=1)
-        if flat_mask is not None and flat_mask[r].any():
-            f = np.flatnonzero(flat_mask[r])
-            # Fill slot: only quiet banners (plain dyes and thin-border banners, whose
-            # middle stays flat) -- stripes/gradients/etc. cross the whole banner and
-            # read as lines. Pick the true closest average color among them.
-            target = src[f].reshape(len(f), -1, 3).mean(axis=1)
-            dm = np.sqrt(((target[:, None, :] - cand_mean[None, :, :]) ** 2).sum(axis=2))
-            best[f] = np.where(quiet[None, :], dm, np.inf).argmin(axis=1)
-            d[f, best[f]] = np.einsum("nd,nd->n", src[f], src[f]) + cand_sq[best[f]] \
-                - 2.0 * np.einsum("nd,nd->n", src[f], cand[best[f]])
         idx_grid[r] = best
-        total_sq += float(np.clip(d[arange, best], 0, None).sum())
-    mean_error = float(np.sqrt(total_sq / (block_rows * slot_cols * PATCH_H * PATCH_W)))
-
-    entries = [[bank.entries[i] for i in row] for row in idx_grid]
+        row_entries = [bank.entries[i] for i in best]
+        row_tiles = tiles[best].copy()
+        if extra:
+            # banners already this close can't gain a layer worth its dye (see _stack_layers)
+            todo = d[arange, best] > _LAYER_MIN_GAIN * PATCH_H * PATCH_W
+            slots = np.flatnonzero(todo)
+            if len(slots):
+                m = min(_LAYER_STARTS, len(cand))
+                starts = np.argpartition(d[slots], m - 1, axis=1)[:, :m]        # (n, m) candidate indices
+                target = np.repeat(src[slots].reshape(len(slots), -1, 3), m, axis=0)
+                budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
+                used = start_used[starts.reshape(-1)].copy()
+                final, added = _stack_layers(target, cand[starts.reshape(-1)].reshape(len(target), -1, 3),
+                                             layer_alphas, budget, used)
+                pick = ((target - final) ** 2).sum(axis=(1, 2)).reshape(len(slots), m).argmin(axis=1)
+                for i, s in enumerate(slots):
+                    layers = added[i * m + pick[i]]
+                    if not layers:
+                        continue
+                    base = bank.entries[starts[i, pick[i]]]
+                    all_layers = base.layers + [(layer_names[k], dye_names[c]) for k, c in layers]
+                    key = (base.base_color, tuple(all_layers))
+                    if key not in stacked:
+                        entry = PaletteEntry(
+                            rgb=(0, 0, 0), base_color=base.base_color,
+                            pattern=all_layers[0][0], pattern_color=all_layers[0][1], more_layers=tuple(all_layers[1:]),
+                        )
+                        tile = flat_tile(entry, bank.pattern_alpha)
+                        rgb = tuple(int(v) for v in tile.reshape(-1, 3).mean(axis=0).round())
+                        stacked[key] = (PaletteEntry(**{**entry.__dict__, "rgb": rgb}), tile)
+                    # The search works at tile resolution; keep the stack only if the real banner
+                    # (composited at full resolution) beats the plain best match by a real margin.
+                    real = float(((src[s] - stacked[key][1].reshape(-1).astype(np.float32)) ** 2).sum())
+                    if real < d[s, best[s]] - _LAYER_MIN_GAIN * PATCH_H * PATCH_W:
+                        row_entries[s], row_tiles[s] = stacked[key]
+        entries.append(row_entries)
+        tile_rows.append(row_tiles)
     return SlotGrid(
         block_rows=block_rows, block_cols=block_cols, entries=entries,
-        mean_error=mean_error, shape_tiles=tiles[idx_grid],
+        mean_error=0.0, shape_tiles=np.stack(tile_rows),  # measured by image_to_slot_grid
     )
 
 

@@ -5,18 +5,21 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from PIL import Image, UnidentifiedImageError
+from PIL import UnidentifiedImageError
 
 from . import __version__
 from .assets import BannerTextures, find_client_jar
 from .colors import DEFAULT_CUSTOM_COLORS, DYE_COLORS, MIXED_WOOD, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .image_io import open_image
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
-from .palette import build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color
+from .palette import (
+    build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas,
+)
 from .schem_writer import write_schem
 from .structure_writer import write_structure
 
-MODES = ("custom", "all", "detailed", "shape")
+MODES = ("custom", "all", "color", "shape")
 FORMATS = ("schem", "litematic", "nbt", "all")
 
 
@@ -25,7 +28,7 @@ def build_palette(mode: str, assets_path: str | None, colors: tuple[str, ...] = 
         return build_custom_palette(colors)
     if mode == "all":
         return build_all_palette()
-    if mode == "detailed":
+    if mode == "color":
         jar = find_client_jar(assets_path)
         print(f"Using client jar for textures: {jar}", file=sys.stderr)
         textures = BannerTextures(jar)
@@ -45,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("image", type=Path, help="Source image path")
     parser.add_argument("output", type=Path, help="Output path prefix (extension(s) added automatically)")
-    parser.add_argument("--mode", choices=MODES, default="shape", help="Color palette mode (default: shape). 'shape' matches each slot's patch of the image against the rendered look of every single-pattern banner, so patterns follow edges instead of being picked for their average color (ignores --color-fidelity)")
+    parser.add_argument("--mode", choices=(*MODES, "detailed"), metavar="{shape,color,all,custom}", default="shape", help="Color palette mode (default: shape). 'shape' compares each banner's patch of the image with what every banner actually looks like, so patterns follow edges (ignores --color-fidelity). 'color' (formerly 'detailed') picks banners and their pattern layers for the closest average color. 'all' uses the 16 plain dye colors; 'custom' only the colors in --colors")
     parser.add_argument("--colors", default=",".join(DEFAULT_CUSTOM_COLORS), metavar="NAMES", help=f"Custom mode only: comma-separated dye colors to use (default: {','.join(DEFAULT_CUSTOM_COLORS)}). One or more of: {', '.join(DYE_COLORS)}")
     parser.add_argument("--color-map", choices=("nearest", "scale"), default="nearest", help="Custom mode only. nearest: each pixel snaps to the closest selected color (default). scale: stretch the image's light-to-dark range across the selected colors, dark to light, so even a dim image uses all of them")
     parser.add_argument("--format", choices=FORMATS, default="all", help="Output schematic format(s) (default: all)")
@@ -55,10 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--woods", default=",".join(WOOD_VARIANTS), metavar="NAMES", help=f"Mixed wood only: comma-separated woods to choose from (default: all). One or more of: {', '.join(WOOD_VARIANTS)}")
     parser.add_argument("--color-fidelity", type=float, default=0, metavar="0-100", help="Dither strength: 0 is flat nearest-color (crisp, banded), 100 is full Floyd-Steinberg dithering (speckled, but colors average out closer to the original per region). Default: 0")
     parser.add_argument("--edge-priority", type=float, default=0, metavar="0-100", help="0: area-average resampling (BOX), most accurate average color per banner (default). 100: point-sampling (NEAREST), keeps sharp edges/text crisp at the cost of color accuracy. In-between values cross-fade the two")
-    parser.add_argument("--plain-fills", action="store_true", help="Shape mode only: fills use only plain and thin-border banners (no stripes/gradients)")
+    parser.add_argument("--layers", type=int, default=6, metavar="1-6", help="Shape and color modes: up to this many pattern layers per banner (default: 6). Extra layers are stacked only where they bring a banner closer to the image (its edges in shape mode, its average color in color mode); each costs another dye and loom step")
     parser.add_argument("--auto-crop", action="store_true", help="Trim thin frames/padding from the image")
     parser.add_argument("--auto-align", action="store_true", help="Crop the image to a whole number of source pixels per banner, avoiding edge artifacts from slight resolution mismatches")
-    parser.add_argument("--assets", type=str, default=None, metavar="JAR", help="Path to a Minecraft client jar (needed for shape and detailed modes); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
+    parser.add_argument("--assets", type=str, default=None, metavar="JAR", help="Path to a Minecraft client jar (needed for shape and color modes); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--preview", action="store_true", help="Also save a .preview.png of the finished wall, shelves and all (real banner and wood textures when a client jar is available, flat colors otherwise)")
     args = parser.parse_args(argv)
     try:
@@ -77,10 +80,13 @@ def main(argv: list[str] | None = None) -> int:
     for flag, value in (("--color-fidelity", args.color_fidelity), ("--edge-priority", args.edge_priority)):
         if not 0 <= value <= 100:
             parser.error(f"{flag} must be between 0 and 100")
+    if not 1 <= args.layers <= 6:
+        parser.error("--layers must be between 1 and 6")
+    if args.mode == "detailed":  # the old name for color mode
+        args.mode = "color"
 
     try:
-        image = Image.open(args.image)
-        image.load()
+        image = open_image(args.image)
     except FileNotFoundError:
         return _fail(f"image not found: {args.image}")
     except (UnidentifiedImageError, OSError) as exc:
@@ -109,7 +115,9 @@ def main(argv: list[str] | None = None) -> int:
         edge_amount=args.edge_priority / 100, blocks_wide=args.width,
         shape_bank=shape_bank,
         color_map=args.color_map if args.mode == "custom" else "nearest",
-        auto_crop=args.auto_crop, plain_fills=args.plain_fills, auto_align=args.auto_align,
+        auto_crop=args.auto_crop, auto_align=args.auto_align,
+        max_layers=args.layers,
+        pattern_alpha=pattern_alphas(textures) if textures is not None and args.mode == "color" else None,
         wood_faces=shelf_faces(textures, args.woods) if mixed else None,
     )
     print(f"Build size: {grid.block_cols} x {grid.block_rows} shelf blocks "

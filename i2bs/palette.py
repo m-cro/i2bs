@@ -2,19 +2,20 @@
 
 "custom"   -> plain banners in only the dye colors the user picked.
 "all"      -> the 16 plain dye-color banners.
-"detailed" -> 16 base colors x pattern x 16 pattern colors, with the
-              average rendered color of each combo computed from the
-              real banner cloth + pattern-mask textures (one pattern
-              layer; banners support up to 6 but that combinatorial
-              space is not worth the NBT bloat for pixel art).
+"color"    -> (Closest Average; "detailed" in older versions) 16 base colors x
+              pattern x 16 pattern colors, each as its average color over the
+              banner's front; image_map stacks more layers onto these where
+              they bring a banner's average color closer.
 
 Each palette entry carries enough information to build the actual item
-NBT for that banner (base color, and optionally one pattern + its color).
+NBT for that banner (base color, and optionally its pattern layers + their colors).
+Shape-matched builds can stack up to MAX_LAYERS pattern layers per banner (see
+image_map._shape_grid); the other modes use one.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
@@ -23,12 +24,23 @@ from .assets import BannerTextures
 from .colors import DYE_COLORS
 
 
+# A loom can put up to 6 pattern layers on one banner.
+MAX_LAYERS = 6
+
+
 @dataclass(frozen=True)
 class PaletteEntry:
     rgb: tuple[int, int, int]
     base_color: str
     pattern: str | None = None
     pattern_color: str | None = None
+    more_layers: tuple[tuple[str, str], ...] = ()  # (pattern, color) layers above the first, bottom up
+
+    @property
+    def layers(self) -> list[tuple[str, str]]:
+        """Every pattern layer, bottom up, as (pattern, color)."""
+        first = [(self.pattern, self.pattern_color)] if self.pattern is not None else []
+        return first + list(self.more_layers)
 
 
 # The 64x64 banner texture sheet also contains the (unrelated, un-dyed)
@@ -64,55 +76,27 @@ def build_all_palette() -> list[PaletteEntry]:
 
 
 def build_detailed_palette(textures: BannerTextures) -> list[PaletteEntry]:
-    """Closed-form average color of every (base, pattern, pattern-color) combo.
+    """Average color of every (base, pattern, pattern-color) banner (closest-average mode).
 
-    For a base layer tinted by `base_color` with a single pattern overlay
-    tinted by `pattern_color`, alpha-blended per pixel, the mean color over
-    the cloth-shaped mask works out to a simple linear combination of the
-    two colors (derivation: mean of (overlay*a + base*(1-a)) splits into
-    mean(base) - mean(base*a) + mean(overlay*a), and tint(shading, color)
-    is linear in color), so we only need a few precomputed per-pattern
-    scalars rather than compositing every combo pixel-by-pixel.
-
-    The coefficients are normalized against `sb_total` (not against the
-    theoretical max of 255) so that a combo with no visual pattern (e.g.
-    the "base" pattern, which has the same shape/shading as the base cloth
-    itself) reduces to exactly the plain dye color -- the cloth shading
-    texture isn't pure white (mean ~0.92x), so dividing by 255 instead
-    would make every patterned entry ~8% darker than the plain entries for
-    no visual reason, splitting the palette into two inconsistent
-    brightness scales.
+    The average is taken over the banner's front with the pattern's coverage a
+    blending the two dyes, base * (1 - mean a) + pattern * mean a: the same flat
+    rendering the shape bank, closest-average layering and the error measure use,
+    so every part of the matcher agrees on what color a banner is (and a plain
+    banner is exactly its dye color).
     """
-    base_shading, base_alpha = _channel_arrays(textures.base)
-    mask = base_alpha > 0
-    sb_total = float(base_shading[mask].sum())
-
     entries: list[PaletteEntry] = [
         PaletteEntry(rgb=rgb, base_color=name) for name, rgb in DYE_COLORS.items()
     ]
-
-    for pattern_id, pattern_img in textures.patterns.items():
-        p_shading, p_alpha = _channel_arrays(pattern_img)
-        sa_p = float((p_shading[mask] * p_alpha[mask]).sum())
-        sb_p = float((base_shading[mask] * p_alpha[mask]).sum())
-        base_term_coeff = (sb_total - sb_p) / sb_total
-        pattern_term_coeff = sa_p / sb_total
-
+    for pattern_id, alpha in pattern_alphas(textures).items():
+        cover = float(alpha.mean())
         for base_name, base_rgb in DYE_COLORS.items():
             for pattern_name, pattern_rgb in DYE_COLORS.items():
                 if pattern_name == base_name:
                     continue  # identical to the plain base banner, skip
-                rgb = tuple(
-                    int(round(min(255.0, max(0.0,
-                        base_rgb[c] * base_term_coeff + pattern_rgb[c] * pattern_term_coeff
-                    ))))
-                    for c in range(3)
-                )
+                rgb = tuple(int(round(base_rgb[c] * (1 - cover) + pattern_rgb[c] * cover)) for c in range(3))
                 entries.append(PaletteEntry(
-                    rgb=rgb, base_color=base_name,
-                    pattern=pattern_id, pattern_color=pattern_name,
+                    rgb=rgb, base_color=base_name, pattern=pattern_id, pattern_color=pattern_name,
                 ))
-
     return entries
 
 
@@ -157,6 +141,41 @@ class ShapeBank:
     entries: list[PaletteEntry]
     patches: np.ndarray   # (N, TILE_H*TILE_W*3) float32, the tiles flattened for matching
     tiles: np.ndarray     # (N, TILE_H, TILE_W, 3) uint8
+    # For stacking extra layers: each pattern's coverage at full face resolution, (FACE_H, FACE_W) 0..1.
+    pattern_alpha: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _reduce_face(face: np.ndarray) -> np.ndarray:
+    """(..., FACE_H, FACE_W, 3) -> (..., TILE_H, TILE_W, 3) area average, uint8."""
+    lead = face.shape[:-3]
+    out = face.reshape(*lead, TILE_H, FACE_H // TILE_H, TILE_W, FACE_W // TILE_W, 3).mean(axis=(-4, -2))
+    return np.clip(out, 0, 255).round().astype(np.uint8)
+
+
+def flat_face(entry: PaletteEntry, pattern_alpha: dict[str, np.ndarray]) -> np.ndarray:
+    """(FACE_H, FACE_W, 3) float: the banner's front without cloth shading (as the shape bank draws it),
+    every layer composited in order."""
+    face = np.empty((FACE_H, FACE_W, 3))
+    face[:] = DYE_COLORS[entry.base_color]
+    for pattern, color in entry.layers:
+        a = pattern_alpha[pattern][..., None]
+        face = face * (1 - a) + np.asarray(DYE_COLORS[color], dtype=np.float64) * a
+    return face
+
+
+def flat_tile(entry: PaletteEntry, pattern_alpha: dict[str, np.ndarray]) -> np.ndarray:
+    """(TILE_H, TILE_W, 3) uint8 shape-bank style tile for any entry, including stacked layers."""
+    return _reduce_face(flat_face(entry, pattern_alpha))
+
+
+def pattern_alphas(textures: BannerTextures) -> dict[str, np.ndarray]:
+    """Each pattern's coverage of the banner front, (FACE_H, FACE_W) 0..1 (the full-cover "base" left out)."""
+    out = {}
+    for pattern_id, img in textures.patterns.items():
+        alpha = np.asarray(img, dtype=np.float64)[FACE_Y, FACE_X, 3] / 255.0
+        if pattern_id != "base" and alpha.max() > 0:
+            out[pattern_id] = alpha
+    return out
 
 
 def build_shape_bank(textures: BannerTextures) -> ShapeBank:
@@ -178,12 +197,14 @@ def build_shape_bank(textures: BannerTextures) -> ShapeBank:
 
     off_diagonal = ~np.eye(16, dtype=bool)
     pairs = [(b, c) for b in range(16) for c in range(16) if b != c]
+    pattern_alpha: dict[str, np.ndarray] = {}
     for pattern_id, img in textures.patterns.items():
         if pattern_id == "base":
             continue  # a full-cover pattern is just a plain banner of another color
         alpha = np.asarray(img, dtype=np.float64)[FACE_Y, FACE_X, 3] / 255.0  # (40,20)
         if alpha.max() == 0:
             continue
+        pattern_alpha[pattern_id] = alpha
         a = alpha[None, None, :, :, None]
         comp = dye[:, None, None, None, :] * (1 - a) + dye[None, :, None, None, :] * a  # (16,16,40,20,3)
         reduce(comp[off_diagonal])
@@ -196,7 +217,8 @@ def build_shape_bank(textures: BannerTextures) -> ShapeBank:
         )
 
     tiles = np.concatenate(tile_chunks)
-    return ShapeBank(entries=entries, patches=tiles.reshape(len(tiles), -1).astype(np.float32), tiles=tiles)
+    return ShapeBank(entries=entries, patches=tiles.reshape(len(tiles), -1).astype(np.float32), tiles=tiles,
+                     pattern_alpha=pattern_alpha)
 
 
 def render_entry_tile(textures: BannerTextures, entry: PaletteEntry) -> np.ndarray:
@@ -209,9 +231,9 @@ def render_entry_tile(textures: BannerTextures, entry: PaletteEntry) -> np.ndarr
 
     shade, _ = layer(textures.base)
     color = np.asarray(DYE_COLORS[entry.base_color], dtype=np.float64) * shade
-    if entry.pattern:
-        p_shade, p_alpha = layer(textures.patterns[entry.pattern])
-        pattern_rgb = np.asarray(DYE_COLORS[entry.pattern_color], dtype=np.float64) * p_shade
+    for pattern, pattern_color in entry.layers:
+        p_shade, p_alpha = layer(textures.patterns[pattern])
+        pattern_rgb = np.asarray(DYE_COLORS[pattern_color], dtype=np.float64) * p_shade
         color = color * (1 - p_alpha) + pattern_rgb * p_alpha
     tile = color.reshape(TILE_H, FACE_H // TILE_H, TILE_W, FACE_W // TILE_W, 3).mean(axis=(1, 3))
     return np.clip(tile, 0, 255).round().astype(np.uint8)

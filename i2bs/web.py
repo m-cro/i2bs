@@ -3,7 +3,7 @@
 Runs entirely on localhost -- it calls the same conversion code the CLI
 uses. Not meant to be exposed to a network; there's no auth and uploaded
 images are processed with no sandboxing beyond what Pillow already does.
-The shape/detailed modes and the real-banner preview read textures from your
+The shape-matched and closest-average modes and the real-banner preview read textures from your
 own local Minecraft client jar, which is why this isn't a hosted service.
 
 Flow: upload the image once (/api/upload), then the frontend re-requests
@@ -26,7 +26,7 @@ import time
 import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request, send_from_directory, url_for
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory, url_for
 from PIL import Image
 from werkzeug.exceptions import HTTPException
 
@@ -35,10 +35,12 @@ import numpy as np
 from . import __version__
 from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
 from .colors import DEFAULT_CUSTOM_COLORS, DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .image_io import open_image
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
-from .palette import build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color
+from .palette import MAX_LAYERS, pattern_alphas, build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color
 from .schem_writer import write_schem
+from . import theme_assets
 from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
 
 WORK_DIR = Path(tempfile.gettempdir()) / "i2bs_web"
@@ -98,6 +100,17 @@ def get_textures():
     return _textures_cache
 
 
+_pattern_alpha_cache = None
+
+
+def _pattern_alpha():
+    """Pattern shapes from the client jar (for closest-average banners: their layers and their error)."""
+    global _pattern_alpha_cache
+    if _pattern_alpha_cache is None:
+        _pattern_alpha_cache = pattern_alphas(get_textures())
+    return _pattern_alpha_cache
+
+
 def _attach_real_banner_tiles(grid) -> None:
     """Flat-palette modes: swap the flat per-slot colors in the preview for real
     banner renders (cloth shading + pattern). Silently keeps flat colors if no
@@ -145,7 +158,7 @@ def build_palette(mode: str, colors: tuple[str, ...] = ()):
         if not colors:
             raise SettingsError("Pick at least one color for custom mode.")
         return build_custom_palette(colors)
-    if mode == "detailed":
+    if mode == "color":
         palette = get_detailed_palette()
         if palette is None:
             raise FileNotFoundError(_detailed_palette_error)
@@ -185,31 +198,16 @@ def _make_grid(image, settings):
         bank = get_shape_bank()
         grid = image_to_slot_grid(
             image, settings["height"], None, shape_bank=bank,
-            plain_fills=settings["plain_fills"], **common,
+            max_layers=settings["layers"], **common,
         )
         return grid, len(bank.entries), None
     palette = build_palette(settings["mode"], settings["colors"])
-    grid = image_to_slot_grid(image, settings["height"], palette, dither_strength=settings["dither_strength"], **common)
-    return grid, len(palette), palette
-
-
-def _detailed_comparison(session: dict, settings: dict):
-    """What "detailed" mode would score for the same crop/size as the current
-    preview -- cached per session so slider drags that don't change the geometry
-    don't pay for a second full conversion. None if no client jar is available."""
-    key = (
-        settings["height"], settings["width"], settings["edge_amount"],
-        settings["auto_crop"], settings["auto_align"], settings["crop_offset"], settings["crop_rect"],
+    grid = image_to_slot_grid(
+        image, settings["height"], palette, dither_strength=settings["dither_strength"],
+        pattern_alpha=_pattern_alpha() if settings["mode"] == "color" else None,
+        max_layers=settings["layers"] if settings["mode"] == "color" else 1, **common,
     )
-    cached = session.get("detailed_cmp")
-    if cached and cached[0] == key:
-        return cached[1]
-    try:
-        grid, _, _ = _make_grid(session["image"], {**settings, "mode": "detailed", "dither_strength": 0.0})
-    except FileNotFoundError:
-        grid = None
-    session["detailed_cmp"] = (key, grid)
-    return grid
+    return grid, len(palette), palette
 
 
 def _sweep_sessions():
@@ -241,7 +239,9 @@ def _jar_status() -> dict:
 
 def _parse_settings(args) -> dict:
     mode = args.get("mode", "shape")
-    if mode not in ("custom", "all", "detailed", "shape"):
+    if mode == "detailed":  # the old name for closest-average mode
+        mode = "color"
+    if mode not in ("custom", "all", "color", "shape"):
         mode = "shape"
     try:
         edge_priority = float(args.get("edge_priority", 0))
@@ -276,7 +276,11 @@ def _parse_settings(args) -> dict:
     if wood == MIXED_WOOD and not woods:
         raise SettingsError("Pick at least one wood for mixed wood.")
 
-    plain_fills = str(args.get("plain_fills", "")).lower() in ("1", "true", "on")
+    try:
+        layers = int(args.get("layers", MAX_LAYERS))
+    except (TypeError, ValueError):
+        layers = MAX_LAYERS
+    layers = max(1, min(layers, MAX_LAYERS))
     auto_crop = str(args.get("auto_crop", "")).lower() in ("1", "true", "on")
     auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
     crop_rect = None
@@ -301,7 +305,8 @@ def _parse_settings(args) -> dict:
         "mode": mode, "height": height, "width": width, "lock_aspect": lock_aspect,
         "dither_strength": dither_strength, "edge_amount": edge_amount,
         "auto_crop": auto_crop,
-        "auto_align": auto_align, "crop_offset": tuple(crop_offset), "crop_rect": crop_rect, "plain_fills": plain_fills,
+        "auto_align": auto_align, "crop_offset": tuple(crop_offset), "crop_rect": crop_rect,
+        "layers": layers,
     }
 
 
@@ -338,6 +343,7 @@ def index():
     return render_template(
         "index.html",
         jar=_jar_status(),
+        has_logo=theme_assets.has_logo(),
         version=__version__,
         wood_variants=WOOD_VARIANTS,
         dye_hexes=[_hex(c) for c in DYE_COLORS.values()],
@@ -345,6 +351,15 @@ def index():
         dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
     )
+
+
+@app.route("/theme-tex/<name>")
+def theme_texture(name):
+    """Decorative textures for the themes, from the user's own Minecraft install."""
+    data = theme_assets.get(name)
+    if data is None:
+        return jsonify(error="Not available."), 404
+    return Response(data, mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.route("/api/status", methods=["GET"])
@@ -359,9 +374,7 @@ def api_upload():
     if file is None or file.filename == "":
         return jsonify(error="Choose an image file first."), 400
     try:
-        image = Image.open(file.stream)
-        image.load()
-        image = image.convert("RGB")
+        image = open_image(file.stream).convert("RGB")
     except Exception:
         return jsonify(error="Couldn't read that as an image."), 400
 
@@ -396,20 +409,6 @@ def api_preview():
     woods_used = _woods_used(grid, settings)
     preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
 
-    suggestion = None
-    if settings["mode"] == "all" and grid.mean_error > 40:
-        detailed_grid = _detailed_comparison(session, settings)
-        if detailed_grid is not None:
-            if detailed_grid.mean_error < grid.mean_error * 0.75:
-                pct = round(100 * (1 - detailed_grid.mean_error / grid.mean_error))
-                suggestion = (
-                    f"This image has colors the “{settings['mode']}” palette can't match well "
-                    f"(avg error {grid.mean_error:.0f}). “detailed” mode would cut that by "
-                    f"~{pct}% (to {detailed_grid.mean_error:.0f}) using banner patterns."
-                )
-    if suggestion is None and settings["mode"] in ("custom", "all", "detailed") and settings["dither_strength"] == 0 and grid.mean_error > 55:
-        suggestion = "Color matching looks rough for this image -- try raising color fidelity, which usually helps a lot."
-
     return jsonify(
         preview=_png_data_url(preview_img),
         block_cols=grid.block_cols,
@@ -421,7 +420,6 @@ def api_preview():
         max_error=441,
         crop_box=grid.crop_box,
         crop_slack=grid.crop_slack,
-        suggestion=suggestion,
         woods_used=woods_used,
         exceeds_structure_limit=grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS,
     )
@@ -494,7 +492,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI locally.")
     parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; don't expose it to a network you don't trust.")
     parser.add_argument("--port", type=int, default=5050, help="Port (default: 5050)")
-    parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/detailed modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
+    parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/color modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--open", action="store_true", help="Open the UI in your browser on start")
     parser.add_argument("--debug", action="store_true", help="Flask debug mode (auto-reload; never enable on an exposed host)")
@@ -512,7 +510,7 @@ def main(argv: list[str] | None = None) -> None:
     if status["available"]:
         log.info("Minecraft textures: %s", status["jar"])
     else:
-        log.warning("No Minecraft client jar found -- shape/detailed modes are disabled. %s", status["message"])
+        log.warning("No Minecraft client jar found -- shape-matched and closest-average modes are disabled. %s", status["message"])
     if args.open:
         import threading, webbrowser
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()

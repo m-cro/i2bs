@@ -114,3 +114,14 @@ def test_structure(tmp_path, capsys):
     top_right = next(b for b in blocks if [int(v) for v in b["pos"]] == [1, 1, 0])
     assert set(_slots(top_right["nbt"]["Items"]).values()) == {"minecraft:red_banner"}
     assert capsys.readouterr().err == ""  # no size warning for a small build
+
+
+def test_every_pattern_layer_is_written_in_order():
+    from i2bs.nbt_common import banner_item_compound
+
+    entry = PaletteEntry(rgb=(0, 0, 0), base_color="white", pattern="half_vertical", pattern_color="blue",
+                         more_layers=(("stripe_center", "red"), ("border", "black")))
+    layers = banner_item_compound(entry)["components"]["minecraft:banner_patterns"]
+    assert [(str(x["pattern"]), str(x["color"])) for x in layers] == [
+        ("half_vertical", "blue"), ("stripe_center", "red"), ("border", "black")]
+    assert "components" not in banner_item_compound(PaletteEntry(rgb=(0, 0, 0), base_color="red"))

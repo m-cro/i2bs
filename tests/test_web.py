@@ -53,6 +53,26 @@ def test_upload_too_large_is_json(client):
     assert res.get_json()["error"]
 
 
+def test_upload_heic(client):
+    pytest.importorskip("pillow_heif")
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), (200, 30, 30)).save(buf, format="HEIF")
+    buf.seek(0)
+    res = client.post("/api/upload", data={"image": (buf, "IMG_0001.HEIC")})
+    assert res.status_code == 200
+    assert (res.get_json()["width"], res.get_json()["height"]) == (60, 40)
+
+
+def test_upload_applies_exif_orientation(client):
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotated 90 degrees, as phone cameras save portrait shots
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), (30, 30, 200)).save(buf, format="JPEG", exif=exif.tobytes())
+    buf.seek(0)
+    res = client.post("/api/upload", data={"image": (buf, "portrait.jpg")})
+    assert (res.get_json()["width"], res.get_json()["height"]) == (40, 60)
+
+
 def test_unknown_route_is_json(client):
     res = client.get("/nope")
     assert res.status_code == 404 and res.get_json()["error"]
@@ -169,3 +189,77 @@ def test_color_map_through_the_api(client):
         assert res.status_code == 200
     assert web._parse_settings({"color_map": "bogus"})["color_map"] == "nearest"
     assert web._parse_settings({"color_map": "scale"})["color_map"] == "scale"
+
+
+def test_background_images_only_serve_allowlisted_names(client, monkeypatch, tmp_path):
+    import zipfile
+    from i2bs import theme_assets
+
+    jar = tmp_path / "client.jar"
+    buf = io.BytesIO()
+    Image.new("RGBA", (256, 256), (255, 255, 255, 255)).save(buf, format="PNG")
+    with zipfile.ZipFile(jar, "w") as z:
+        z.writestr("assets/minecraft/textures/environment/clouds.png", buf.getvalue())
+        z.writestr("assets/minecraft/textures/block/dirt.png", buf.getvalue())
+    monkeypatch.setenv("I2BS_JAR", str(jar))
+    monkeypatch.setattr(theme_assets, "_cache", {})
+
+    res = client.get("/theme-tex/clouds")
+    assert res.status_code == 200 and res.mimetype == "image/png"
+    assert Image.open(io.BytesIO(res.data)).size == (256, 24)
+    assert client.get("/theme-tex/dirt").status_code == 404  # raw jar files aren't served
+    assert client.get("/theme-tex/..%2Fmoon").status_code == 404
+
+
+def test_background_images_without_a_jar_use_flat_stand_ins(client, monkeypatch, tmp_path):
+    from i2bs import theme_assets
+
+    monkeypatch.setenv("I2BS_JAR", str(tmp_path / "missing.jar"))
+    monkeypatch.setattr(theme_assets, "_cache", {})
+    for name in ("clouds", "moon"):
+        res = client.get(f"/theme-tex/{name}")
+        assert res.status_code == 200, name
+        Image.open(io.BytesIO(res.data)).verify()
+    assert client.get("/theme-tex/logo").status_code == 404  # the page keeps its drawn logo
+    assert client.get("/theme-tex/icon").status_code == 404
+    page = client.get("/").data
+    assert b"favicon.svg" in page and b"theme-tex/icon" not in page
+    assert b'id="lockAspectCheck"' in client.get("/").data
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 6), ("3", 3), ("9", 6), ("0", 1), ("abc", 6)])
+def test_layers_setting_is_clamped(raw, expected):
+    args = {} if raw is None else {"layers": raw}
+    assert web._parse_settings(args)["layers"] == expected
+
+
+@pytest.fixture()
+def no_jar(monkeypatch, tmp_path):
+    monkeypatch.setenv("I2BS_JAR", str(tmp_path / "missing.jar"))
+    for name in ("_detailed_palette_cache", "_detailed_palette_error", "_textures_cache",
+                 "_pattern_alpha_cache", "_shape_bank_cache", "_shape_bank_error"):
+        monkeypatch.setattr(web, name, None)
+
+
+def _striped_png():
+    """Thin red and white stripes: each banner's patch is half and half, so a plain banner's
+    average color matches but its pixels don't."""
+    img = Image.new("RGB", (60, 40), (240, 240, 240))
+    for x in range(0, 60, 2):
+        for y in range(40):
+            img.putpixel((x, y), (180, 40, 40))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+def test_error_counts_every_pixel_not_just_the_average(client, no_jar):
+    token = client.post("/api/upload", data={"image": (_striped_png(), "s.png")}).get_json()["token"]
+    body = client.get(f"/api/preview?token={token}&mode=all&height=4&auto_crop=0&auto_align=0").get_json()
+    assert body["mean_error"] > 50  # plain banners can't show the stripes
+
+
+def test_detailed_is_the_old_name_for_color_mode():
+    assert web._parse_settings({"mode": "detailed"})["mode"] == "color"
+    assert web._parse_settings({"mode": "color"})["mode"] == "color"

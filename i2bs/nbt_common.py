@@ -46,13 +46,11 @@ def banner_item_compound(entry: PaletteEntry) -> Compound:
         "id": String(f"minecraft:{entry.base_color}_banner"),
         "count": Int(1),
     }
-    if entry.pattern is not None:
+    if entry.layers:
         data["components"] = Compound({
             "minecraft:banner_patterns": List[Compound]([
-                Compound({
-                    "pattern": String(entry.pattern),
-                    "color": String(entry.pattern_color),
-                })
+                Compound({"pattern": String(pattern), "color": String(color)})
+                for pattern, color in entry.layers
             ])
         })
     return Compound(data)
