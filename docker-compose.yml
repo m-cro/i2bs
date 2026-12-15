@@ -1,0 +1,9 @@
+services:
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:32689:32689"
+    volumes:
+      # Optional Minecraft client jar (not bundled; supply your own, e.g. ./assets/client.jar).
+      - ./assets:/assets:ro
+    restart: unless-stopped
