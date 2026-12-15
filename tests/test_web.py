@@ -112,28 +112,29 @@ def test_safe_stem():
     assert web._safe_stem("日本語.png") == "i2bs"
 
 
-def test_custom_mode_only_uses_selected_colors(client):
+def test_plain_mode_only_uses_selected_colors(client):
     token = _upload(client)
     gen = client.post("/api/generate", json={
-        "token": token, "mode": "custom", "colors": "red,white", "height": 6, "formats": ["litematic"],
+        "token": token, "mode": "plain", "colors": "red,white", "height": 6, "formats": ["litematic"],
     })
     assert gen.status_code == 200
     # the same grid the endpoint builds: every banner must be one of the picked dyes
-    settings = web._parse_settings({"mode": "custom", "colors": "red,white", "height": 6})
+    settings = web._parse_settings({"mode": "plain", "colors": "red,white", "height": 6})
     grid, palette_size, _ = web._make_grid(web._sessions[token]["image"], settings)
     assert palette_size == 2
     assert {e.base_color for row in grid.entries for e in row} <= {"red", "white"}
 
 
-def test_custom_mode_needs_a_color(client):
+@pytest.mark.parametrize("mode", ["plain", "shape", "color"])
+def test_every_mode_needs_a_color(client, mode):
     token = _upload(client)
-    res = client.get(f"/api/preview?token={token}&mode=custom&colors=&height=6")
+    res = client.get(f"/api/preview?token={token}&mode={mode}&colors=&height=6")
     assert res.status_code == 400 and "color" in res.get_json()["error"]
 
 
-def test_custom_mode_ignores_unknown_colors(client):
+def test_plain_mode_ignores_unknown_colors(client):
     token = _upload(client)
-    res = client.get(f"/api/preview?token={token}&mode=custom&colors=red,notacolor&height=6")
+    res = client.get(f"/api/preview?token={token}&mode=plain&colors=red,notacolor&height=6")
     assert res.status_code == 200
 
 
@@ -185,7 +186,7 @@ def test_scale_orders_dark_to_light_and_handles_one_color():
 def test_color_map_through_the_api(client):
     token = _upload(client)
     for cm in ("nearest", "scale", "bogus"):
-        res = client.get(f"/api/preview?token={token}&mode=custom&colors=red,white&color_map={cm}&height=6")
+        res = client.get(f"/api/preview?token={token}&mode=plain&colors=red,white&color_map={cm}&height=6")
         assert res.status_code == 200
     assert web._parse_settings({"color_map": "bogus"})["color_map"] == "nearest"
     assert web._parse_settings({"color_map": "scale"})["color_map"] == "scale"

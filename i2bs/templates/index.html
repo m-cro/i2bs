@@ -86,31 +86,33 @@
   .tagline { color: var(--muted); font-size: 0.86rem; margin-top: 0.3rem; }
   .brand-text { display: flex; flex-direction: column; }
 
-  main { position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+  main { position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 1rem 1.25rem 2rem; }
 
   /* ---------- layout ---------- */
   .layout {
     display: grid; gap: 1rem; align-items: start;
     grid-template-columns: 330px minmax(0, 1fr) 320px;
-    grid-template-rows: auto auto 1fr; /* trailing 1fr soaks up the tall columns so left panels stay tight */
+    grid-template-rows: auto auto auto 1fr; /* trailing 1fr soaks up the tall columns so left panels stay tight */
     grid-template-areas:
       "mode     preview settings"
       "generate preview settings"
+      "footer   preview settings"
       ".        preview settings";
   }
   #modePanel { grid-area: mode; }
   #generatePanel { grid-area: generate; }
+  .site-footer { grid-area: footer; }
   #previewPanel { grid-area: preview; position: sticky; top: 1rem; }
   #settingsPanel { grid-area: settings; }
   @media (max-width: 1150px) {
     .layout {
       grid-template-columns: 330px minmax(0, 1fr);
-      grid-template-rows: auto auto auto 1fr;
-      grid-template-areas: "mode preview" "settings preview" "generate preview" ". preview";
+      grid-template-rows: auto auto auto auto 1fr;
+      grid-template-areas: "mode preview" "settings preview" "generate preview" "footer preview" ". preview";
     }
   }
   @media (max-width: 880px) {
-    .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "preview" "mode" "settings" "generate"; }
+    .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "preview" "mode" "settings" "generate" "footer"; }
     #previewPanel { position: static; }
   }
 
@@ -190,9 +192,18 @@
   /* ---------- custom color picker ---------- */
   .custom-colors { margin-top: 0.8rem; padding-top: 0.85rem; border-top: 1px solid var(--border); }
   .cc-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.6rem; }
-  .cc-title { color: var(--muted); font-size: 0.7rem; text-transform: var(--label-case); letter-spacing: var(--label-spacing); font-weight: 700; }
-  .cc-title output { color: var(--copper-bright); font-family: var(--font-mono); text-transform: none; letter-spacing: 0; margin-left: 0.3rem; }
+  .cc-title { color: var(--muted); font-size: 0.7rem; font-weight: 700; }
   .cc-presets { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+  .colors-picker > summary { cursor: pointer; list-style: none; justify-content: flex-start; }
+  .colors-picker > summary::-webkit-details-marker { display: none; }
+  .colors-picker:not([open]) > summary { margin-bottom: 0; }
+  .colors-picker > summary:hover .cc-title { color: var(--text); }
+  .colors-picker .cc-presets { margin-bottom: 0.6rem; }
+  .cc-chevron {
+    width: 0; height: 0; border-left: 5px solid var(--muted); border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    transition: transform 0.12s;
+  }
+  .colors-picker[open] .cc-chevron { transform: rotate(90deg); }
   .swatch-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
   .dye { position: relative; display: block; cursor: pointer; }
   .dye input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
@@ -332,10 +343,7 @@
   .quality-bar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; height: 10px; }
   .quality-bar i { background: var(--track); border: 1px solid var(--border); transition: background 0.2s; }
   .quality-bar i.on { border-color: transparent; }
-  .site-footer {
-    position: relative; z-index: 1; max-width: 1480px; margin: 0 auto; padding: 0 1.25rem 2rem;
-    color: var(--muted); font-size: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem;
-  }
+  .site-footer { color: var(--muted); font-size: 0.75rem; }
   .site-footer a { color: var(--muted); }
   .site-footer a:hover { color: var(--copper-bright); }
 
@@ -413,8 +421,8 @@
   <div class="layout">
 
     <section class="panel" id="modePanel">
-      <h2 class="panel-title">Color Mode</h2>
-      <div class="mode-cards" role="radiogroup" aria-label="Color mode">
+      <h2 class="panel-title">Pattern Mode</h2>
+      <div class="mode-cards" role="radiogroup" aria-label="Pattern mode">
         <label class="mode-card selected" data-mode="shape" data-needs-jar>
           <input type="radio" name="mode" value="shape" checked>
           <span class="mode-swatch" style="background: linear-gradient(135deg, {{ dyes.blue }} 0 calc(50% - 0.6px), {{ dyes.white }} calc(50% + 0.6px) 100%);"></span>
@@ -425,36 +433,33 @@
           <span class="mode-swatch" style="background: linear-gradient(90deg, {{ dye_hexes|join(', ') }}, {{ dye_hexes|reverse|join(', ') }});"></span>
           <span class="mc-text"><span class="mc-title">Closest Average</span><span class="mc-desc">Patterned banners optimized for average color</span></span>
         </label>
-        <label class="mode-card" data-mode="all">
-          <input type="radio" name="mode" value="all">
-          <span class="mode-swatch" style="background: linear-gradient(90deg, {{ dye_hexes|join(', ') }});"></span>
-          <span class="mc-text"><span class="mc-title">All Dyes</span><span class="mc-desc">The 16 plain dye-color banners</span></span>
-        </label>
-        <label class="mode-card" data-mode="custom">
-          <input type="radio" name="mode" value="custom">
+        <label class="mode-card" data-mode="plain">
+          <input type="radio" name="mode" value="plain">
           <span class="mode-swatch" id="customSwatch"></span>
-          <span class="mc-text"><span class="mc-title">Custom Colors</span><span class="mc-desc">Plain banners in selected colors</span></span>
+          <span class="mc-text"><span class="mc-title">Plain Banners</span><span class="mc-desc">One dye per banner, no patterns</span></span>
         </label>
       </div>
-      <div id="customColors" class="custom-colors hidden">
-        <div class="cc-head">
-          <span class="cc-title">Colors to Use <output id="ccCount"></output></span>
-          <span class="cc-presets">
+      <div id="customColors" class="custom-colors">
+        <details class="colors-picker">
+          <summary class="cc-head"><span class="cc-title">Colors to Use</span><span class="cc-chevron" aria-hidden="true"></span></summary>
+          <div class="cc-presets">
             <button type="button" class="chip" data-preset="rgb">RGB</button>
             <button type="button" class="chip" data-preset="gray">Grays</button>
             <button type="button" class="chip" data-preset="all">All</button>
             <button type="button" class="chip" data-preset="none">None</button>
-          </span>
-        </div>
-        <div class="swatch-grid" role="group" aria-label="Dye colors to use">
-          {% for name, hex in dyes.items() %}
-          <label class="dye" title="{{ name|replace('_', ' ') }}"><input type="checkbox" class="dye-cb" value="{{ name }}" aria-label="{{ name|replace('_', ' ') }}" {% if name in default_colors %}checked{% endif %}><span style="background: {{ hex }};"></span></label>
-          {% endfor %}
-        </div>
-        <div class="cc-head" style="margin-top:0.9rem; margin-bottom:0.45rem;"><span class="cc-title">Apply Colors</span></div>
-        <div class="segmented" role="radiogroup" aria-label="How the selected colors are applied">
-          <label><input type="radio" name="colormap" value="nearest" checked><span>Nearest color</span></label>
-          <label><input type="radio" name="colormap" value="scale"><span>Scale to colors</span></label>
+          </div>
+          <div class="swatch-grid" role="group" aria-label="Dye colors to use">
+            {% for name, hex in dyes.items() %}
+            <label class="dye" title="{{ name|replace('_', ' ') }}"><input type="checkbox" class="dye-cb" value="{{ name }}" aria-label="{{ name|replace('_', ' ') }}" {% if name in default_colors %}checked{% endif %}><span style="background: {{ hex }};"></span></label>
+            {% endfor %}
+          </div>
+        </details>
+        <div id="applyColors">
+          <div class="cc-head" style="margin-top:0.9rem; margin-bottom:0.45rem;"><span class="cc-title">Apply Colors</span></div>
+          <div class="segmented" role="radiogroup" aria-label="How the selected colors are applied">
+            <label><input type="radio" name="colormap" value="nearest" checked><span>Nearest color</span></label>
+            <label><input type="radio" name="colormap" value="scale"><span>Color range scaling</span></label>
+          </div>
         </div>
         <p id="customHint" class="hint"></p>
       </div>
@@ -519,7 +524,7 @@
         </div>
         <div id="woodPicker" class="wood-picker hidden">
           <div class="cc-head">
-            <span class="cc-title">Woods to Use <output id="wpCount"></output></span>
+            <span class="cc-title">Woods to Use</span>
             <span class="cc-presets">
               <button type="button" class="chip" data-wood-preset="all">All</button>
               <button type="button" class="chip" data-wood-preset="none">None</button>
@@ -556,25 +561,23 @@
       </fieldset>
 
       <fieldset class="divided">
-        <legend><span>Priority</span><output id="edgeVal">color</output></legend>
-        <input type="range" id="edgeRange" min="0" max="100" value="0" step="5" aria-label="Color versus edge priority">
-        <div class="scale-labels"><span>color</span><span>edge</span></div>
-        <p class="hint">Color keeps truer averages with softer edges. Edge keeps text and thin strokes crisp at some cost to color</p>
+        <legend><span>Priority</span><output id="edgeVal">colors</output></legend>
+        <input type="range" id="edgeRange" min="0" max="100" value="0" step="5" aria-label="Colors versus edges priority">
+        <div class="scale-labels"><span>colors</span><span>edges</span></div>
       </fieldset>
 
       <fieldset class="divided">
         <label class="row"><input type="checkbox" id="autoCropCheck" checked> Auto-crop</label>
         <label class="row" style="margin-top:0.7rem;"><input type="checkbox" id="autoAlignCheck" checked> Auto-align</label>
-        <p class="hint indent">Aligns image for better edges and averages</p>
       </fieldset>
 
-      <fieldset class="divided">
+      <fieldset class="divided" id="layersField">
         <legend><span>Pattern Layers</span><output id="layersVal">6</output></legend>
         <input type="range" id="layersRange" min="1" max="6" value="6" step="1" aria-label="Pattern layers per banner">
       </fieldset>
 
-      <fieldset class="divided">
-        <legend><span>Color Fidelity</span><output id="fidelityOut"><span id="fidelityVal">0</span>%</output></legend>
+      <fieldset class="divided" id="fidelityField">
+        <legend><span>Color Fidelity</span><output><span id="fidelityVal">0</span>%</output></legend>
         <input type="range" id="fidelityRange" min="0" max="100" value="0" step="5" aria-label="Color fidelity (dithering)">
         <p class="hint">Spreads color error onto neighbors so regions average closer to the image, at the cost of a speckled look</p>
       </fieldset>
@@ -594,12 +597,11 @@
       <div id="downloads" class="downloads"></div>
     </section>
 
+    <footer class="site-footer">
+      <span>i2bs v{{ version }} &middot; <a href="https://github.com/m-cro/i2bs" rel="noopener" target="_blank">GitHub</a></span>
+    </footer>
   </div>
 </main>
-
-<footer class="site-footer">
-  <span>i2bs v{{ version }} &middot; <a href="https://github.com/m-cro/i2bs" rel="noopener" target="_blank">GitHub</a></span>
-</footer>
 
 
 <script>
@@ -621,7 +623,7 @@ const COLORMAP_HINTS = {
 };
 const selectedWoods = () => Array.from(document.querySelectorAll('.wood-cb:checked')).map(el => el.value);
 const isMixedWood = () => $('woodSelect').value === 'mixed';
-const needsColors = () => (currentMode() === 'custom' && selectedColors().length === 0) || (isMixedWood() && selectedWoods().length === 0);
+const needsColors = () => selectedColors().length === 0 || (isMixedWood() && selectedWoods().length === 0);
 const refreshGenerateEnabled = () => { $('generateBtn').disabled = !state.token || needsColors(); };
 
 // fetch + JSON that never surfaces a raw parse error (proxies / crashes can return HTML)
@@ -654,7 +656,7 @@ function currentSettings() {
   };
 }
 
-function edgeLabel(v) { return v === 0 ? 'color' : v === 100 ? 'edge' : `${v}% edge`; }
+function edgeLabel(v) { return v === 0 ? 'colors' : v === 100 ? 'edges' : `${v}% edges`; }
 
 // ---- mode cards ----
 function paintCustomSwatch() {
@@ -663,34 +665,22 @@ function paintCustomSwatch() {
   $('customSwatch').style.background = n
     ? `linear-gradient(90deg, ${picked.map((c, i) => `${DYES[c]} ${i * 100 / n}% ${(i + 1) * 100 / n}%`).join(', ')})`
     : 'repeating-linear-gradient(135deg, #3b322c 0 4px, #2a2420 4px 8px)';
-  $('ccCount').textContent = `${n} of 16`;
   $('customHint').classList.toggle('warn', n === 0);
-  $('customHint').textContent = n === 0 ? 'Pick at least one color to continue' : COLORMAP_HINTS[colorMap()];
+  const hint = n === 0 ? 'Pick at least one color to continue' : currentMode() === 'plain' ? COLORMAP_HINTS[colorMap()] : '';
+  $('customHint').textContent = hint;
+  show($('customHint'), !!hint);
 }
-// A setting the current mode doesn't use is disabled and shown as off (unchecked, or slider at its
-// minimum), so it shows what the build will actually do; the user's own choice comes back with a mode that uses it.
-function setApplies(el, on) {
-  if (el.disabled === !on) return;
-  const prop = el.type === 'checkbox' ? 'checked' : 'value';
-  if (!on) {
-    el.dataset.saved = el[prop];
-    el[prop] = el.type === 'checkbox' ? false : el.min;
-  } else if ('saved' in el.dataset) {
-    el[prop] = el.type === 'checkbox' ? el.dataset.saved === 'true' : el.dataset.saved;
-    delete el.dataset.saved;
-  }
-  el.disabled = !on;
-}
+// Settings the current mode can't use are hidden (their values stay for when they apply again).
 function syncModeUi() {
-  const isShape = currentMode() === 'shape';
-  show($('customColors'), currentMode() === 'custom');
+  const mode = currentMode();
+  show($('applyColors'), mode === 'plain');
+  show($('layersField'), mode === 'shape' || mode === 'color');
+  show($('fidelityField'), mode === 'color' || (mode === 'plain' && colorMap() === 'nearest'));
   paintCustomSwatch();
   refreshGenerateEnabled();
-  setApplies($('fidelityRange'), !isShape);
-  setApplies($('layersRange'), isShape || currentMode() === 'color');
   $('layersVal').textContent = $('layersRange').value;
   $('fidelityVal').textContent = $('fidelityRange').value;
-  $('previewLabel').textContent = JAR.available || currentMode() === 'shape' ? 'Matched' : 'Matched (Flat Colors)';
+  $('previewLabel').textContent = JAR.available || mode === 'shape' ? 'Matched' : 'Matched (Flat Colors)';
   document.querySelectorAll('.mode-card').forEach(c => c.classList.toggle('selected', c.querySelector('input').checked));
 }
 document.querySelectorAll('.mode-card').forEach(card => {
@@ -704,7 +694,7 @@ document.querySelectorAll('.mode-card').forEach(card => {
   input.addEventListener('change', () => { syncModeUi(); schedulePreview(0); });
 });
 document.querySelectorAll('.dye-cb').forEach(cb => cb.addEventListener('change', () => { syncModeUi(); schedulePreview(150); }));
-document.querySelectorAll('input[name=colormap]').forEach(r => r.addEventListener('change', () => { paintCustomSwatch(); schedulePreview(0); }));
+document.querySelectorAll('input[name=colormap]').forEach(r => r.addEventListener('change', () => { syncModeUi(); schedulePreview(0); }));
 const PRESETS = {
   rgb: ['red', 'green', 'blue'], gray: ['white', 'light_gray', 'gray', 'black'],
   all: Object.keys(DYES), none: [],
@@ -715,7 +705,7 @@ document.querySelectorAll('[data-preset]').forEach(btn => btn.addEventListener('
   syncModeUi(); schedulePreview(0);
 }));
 if (!JAR.available) {
-  const fallback = document.querySelector('input[name=mode][value=all]');
+  const fallback = document.querySelector('input[name=mode][value=plain]');
   fallback.checked = true;
 }
 
@@ -730,7 +720,6 @@ function paintWoodSwatch() {
 function syncWoodUi() {
   const mixed = isMixedWood(), n = selectedWoods().length;
   show($('woodPicker'), mixed);
-  $('wpCount').textContent = `${n} of ${Object.keys(WOOD_HEXES).length}`;
   $('woodHint').classList.toggle('warn', n === 0);
   if (n === 0) $('woodHint').textContent = 'Pick at least one wood to continue';
   else $('woodHint').textContent = 'Each block gets whichever wood best matches the image around its banners';

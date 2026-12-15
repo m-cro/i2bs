@@ -9,30 +9,31 @@ from PIL import UnidentifiedImageError
 
 from . import __version__
 from .assets import BannerTextures, find_client_jar
-from .colors import DEFAULT_CUSTOM_COLORS, DYE_COLORS, MIXED_WOOD, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .colors import DYE_COLORS, MIXED_WOOD, WOOD_VARIANTS, parse_dye_names, parse_wood_names
 from .image_io import open_image
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
 from .palette import (
-    build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas,
+    build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas, restrict_bank,
+    restrict_palette,
 )
 from .schem_writer import write_schem
 from .structure_writer import write_structure
 
-MODES = ("custom", "all", "color", "shape")
+MODES = ("shape", "color", "plain")
+# Older names: "detailed" became color; "custom" and "all" became plain.
+OLD_MODES = {"detailed": "color", "custom": "plain", "all": "plain"}
 FORMATS = ("schem", "litematic", "nbt", "all")
 
 
-def build_palette(mode: str, assets_path: str | None, colors: tuple[str, ...] = ()):
-    if mode == "custom":
+def build_palette(mode: str, assets_path: str | None, colors: tuple[str, ...]):
+    if mode == "plain":
         return build_custom_palette(colors)
-    if mode == "all":
-        return build_all_palette()
     if mode == "color":
         jar = find_client_jar(assets_path)
         print(f"Using client jar for textures: {jar}", file=sys.stderr)
         textures = BannerTextures(jar)
-        return dedupe_by_color(build_detailed_palette(textures))
+        return dedupe_by_color(restrict_palette(build_detailed_palette(textures), colors))
     raise ValueError(mode)
 
 
@@ -48,9 +49,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("image", type=Path, help="Source image path")
     parser.add_argument("output", type=Path, help="Output path prefix (extension(s) added automatically)")
-    parser.add_argument("--mode", choices=(*MODES, "detailed"), metavar="{shape,color,all,custom}", default="shape", help="Color palette mode (default: shape). 'shape' compares each banner's patch of the image with what every banner actually looks like, so patterns follow edges (ignores --color-fidelity). 'color' (formerly 'detailed') picks banners and their pattern layers for the closest average color. 'all' uses the 16 plain dye colors; 'custom' only the colors in --colors")
-    parser.add_argument("--colors", default=",".join(DEFAULT_CUSTOM_COLORS), metavar="NAMES", help=f"Custom mode only: comma-separated dye colors to use (default: {','.join(DEFAULT_CUSTOM_COLORS)}). One or more of: {', '.join(DYE_COLORS)}")
-    parser.add_argument("--color-map", choices=("nearest", "scale"), default="nearest", help="Custom mode only. nearest: each pixel snaps to the closest selected color (default). scale: stretch the image's light-to-dark range across the selected colors, dark to light, so even a dim image uses all of them")
+    parser.add_argument("--mode", choices=(*MODES, *OLD_MODES), metavar="{shape,color,plain}", default="shape", help="Pattern mode (default: shape). 'shape' compares each banner's patch of the image with what every banner actually looks like, so patterns follow edges (ignores --color-fidelity). 'color' (formerly 'detailed') picks banners and their pattern layers for the closest average color. 'plain' uses plain banners, one dye each (formerly 'custom'; 'all' still means plain in all 16 colors)")
+    parser.add_argument("--colors", default=",".join(DYE_COLORS), metavar="NAMES", help=f"Comma-separated dye colors to use, in every mode: banners and their pattern layers use only these (default: all 16). One or more of: {', '.join(DYE_COLORS)}")
+    parser.add_argument("--color-map", choices=("nearest", "scale"), default="nearest", help="Plain mode only. nearest: each pixel snaps to the closest selected color (default). scale (color range scaling): stretch the image's light-to-dark range across the selected colors, dark to light, so even a dim image uses all of them; --color-fidelity doesn't apply")
     parser.add_argument("--format", choices=FORMATS, default="all", help="Output schematic format(s) (default: all)")
     parser.add_argument("--height", type=int, required=True, help="Build height, in blocks (shelf rows)")
     parser.add_argument("--width", type=int, default=None, help="Build width, in blocks. Defaults to the image's own aspect ratio; setting this explicitly stretches/squashes the image to fit")
@@ -71,8 +72,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     if args.wood == MIXED_WOOD and not args.woods:
         parser.error("--woods needs at least one wood when --wood is mixed")
-    if args.mode == "custom" and not args.colors:
-        parser.error("--colors needs at least one color in custom mode")
+    if args.mode == "all":
+        args.colors = tuple(DYE_COLORS)
+    args.mode = OLD_MODES.get(args.mode, args.mode)
+    if not args.colors:
+        parser.error("--colors needs at least one color")
     if args.height < 1:
         parser.error("--height must be at least 1")
     if args.width is not None and args.width < 1:
@@ -82,8 +86,6 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{flag} must be between 0 and 100")
     if not 1 <= args.layers <= 6:
         parser.error("--layers must be between 1 and 6")
-    if args.mode == "detailed":  # the old name for color mode
-        args.mode = "color"
 
     try:
         image = open_image(args.image)
@@ -95,14 +97,14 @@ def main(argv: list[str] | None = None) -> int:
     shape_bank = None
     try:
         if args.mode == "shape":
-            shape_bank = build_shape_bank(BannerTextures(find_client_jar(args.assets)))
+            shape_bank = restrict_bank(build_shape_bank(BannerTextures(find_client_jar(args.assets))), args.colors)
             palette = None
             print(f"Shape candidates: {len(shape_bank.entries)} banners", file=sys.stderr)
         else:
             palette = build_palette(args.mode, args.assets, args.colors)
             print(f"Palette size: {len(palette)} colors", file=sys.stderr)
     except FileNotFoundError as exc:
-        return _fail(f"{exc}\n(The 'all' and 'custom' modes work without a Minecraft install.)")
+        return _fail(f"{exc}\n(Plain mode works without a Minecraft install.)")
 
     try:  # optional from here on: real wood/banner textures for wood picking and the preview
         textures = BannerTextures(find_client_jar(args.assets))
@@ -111,10 +113,11 @@ def main(argv: list[str] | None = None) -> int:
     mixed = args.wood == MIXED_WOOD
     grid = image_to_slot_grid(
         image, args.height, palette,
-        dither_strength=args.color_fidelity / 100,
+        dither_strength=0 if args.color_map == "scale" and args.mode == "plain" else args.color_fidelity / 100,
         edge_amount=args.edge_priority / 100, blocks_wide=args.width,
         shape_bank=shape_bank,
-        color_map=args.color_map if args.mode == "custom" else "nearest",
+        color_map=args.color_map if args.mode == "plain" else "nearest",
+        dyes=args.colors,
         auto_crop=args.auto_crop, auto_align=args.auto_align,
         max_layers=args.layers,
         pattern_alpha=pattern_alphas(textures) if textures is not None and args.mode == "color" else None,

@@ -176,3 +176,54 @@ def test_cli_color_mode_and_old_detailed_name(fake_jar, tmp_path):
         out = tmp_path / mode
         assert cli.main([str(src), str(out), "--height", "2", "--mode", mode, "--assets", str(fake_jar), "--format", "nbt"]) == 0
         assert out.with_suffix(".nbt").is_file()
+
+
+def _stacked_target_image(bank):
+    """A wall of white banners with a blue left half and a thin red stripe (two layers)."""
+    from i2bs.palette import PaletteEntry, flat_tile
+    target = PaletteEntry(rgb=(0, 0, 0), base_color="white", pattern="half_vertical", pattern_color="blue",
+                          more_layers=(("stripe_center", "red"),))
+    return Image.fromarray(np.tile(flat_tile(target, bank.pattern_alpha), (2, 3, 1)))
+
+
+def test_shape_mode_keeps_to_the_chosen_dyes_layers_included(two_pattern_jar):
+    from i2bs.palette import entry_dyes
+
+    bank = build_shape_bank(BannerTextures(two_pattern_jar))
+    img = _stacked_target_image(bank)
+    free = image_to_slot_grid(img, 2, None, shape_bank=bank, blocks_wide=1, max_layers=2)
+    assert any("red" in entry_dyes(e) for row in free.entries for e in row)  # red is what the image wants
+    # Red isn't allowed: the white/blue half banner is, and an extra layer must not bring red back in.
+    dyes = ("white", "blue", "black")
+    kept = image_to_slot_grid(img, 2, None, shape_bank=bank, blocks_wide=1, max_layers=2, dyes=dyes)
+    assert all(entry_dyes(e) <= set(dyes) for row in kept.entries for e in row)
+
+
+def test_color_mode_keeps_to_the_chosen_dyes_layers_included(two_pattern_jar):
+    from i2bs.palette import build_detailed_palette, entry_dyes, pattern_alphas
+
+    tex = BannerTextures(two_pattern_jar)
+    palette, alpha = build_detailed_palette(tex), pattern_alphas(tex)
+    img = Image.new("RGB", (30, 20), (122, 130, 183))
+    dyes = ("white", "blue", "gray")
+    for dither in (0, 1):
+        grid = image_to_slot_grid(img, 1, palette, blocks_wide=1, pattern_alpha=alpha, max_layers=3,
+                                  dither_strength=dither, dyes=dyes)
+        assert all(entry_dyes(e) <= set(dyes) for row in grid.entries for e in row)
+
+
+def test_one_dye_leaves_only_its_plain_banner(fake_jar):
+    bank = build_shape_bank(BannerTextures(fake_jar))
+    grid = image_to_slot_grid(_image(), 2, None, shape_bank=bank, max_layers=6, dyes=("red",))
+    assert {(e.base_color, tuple(e.layers)) for row in grid.entries for e in row} == {("red", ())}
+
+
+def test_cli_colors_apply_to_shape_mode(fake_jar, tmp_path):
+    import nbtlib
+    src = tmp_path / "in.png"
+    _image().save(src)
+    out = tmp_path / "art"
+    assert cli.main([str(src), str(out), "--height", "2", "--assets", str(fake_jar), "--colors", "white,black",
+                     "--format", "nbt"]) == 0
+    items = [i for be in nbtlib.load(out.with_suffix(".nbt"))["blocks"] if "nbt" in be for i in be["nbt"]["Items"]]
+    assert items and {str(i["id"]) for i in items} <= {"minecraft:white_banner", "minecraft:black_banner"}

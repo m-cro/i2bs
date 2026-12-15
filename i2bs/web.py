@@ -34,11 +34,14 @@ import numpy as np
 
 from . import __version__
 from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
-from .colors import DEFAULT_CUSTOM_COLORS, DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .colors import DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
 from .image_io import open_image
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
-from .palette import MAX_LAYERS, pattern_alphas, build_all_palette, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color
+from .palette import (
+    MAX_LAYERS, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas,
+    restrict_bank, restrict_palette,
+)
 from .schem_writer import write_schem
 from . import theme_assets
 from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
@@ -141,29 +144,39 @@ def _woods_used(grid, settings) -> list[str]:
 
 
 def get_detailed_palette():
-    """Built once per server process -- the client jar's textures don't change."""
+    """Every closest-average banner, not yet deduplicated (so it can be limited to some
+    dyes first). Built once per server process -- the client jar's textures don't change."""
     global _detailed_palette_cache, _detailed_palette_error
     if _detailed_palette_cache is None and _detailed_palette_error is None:
         try:
             jar = find_client_jar(None)
             textures = BannerTextures(jar)
-            _detailed_palette_cache = dedupe_by_color(build_detailed_palette(textures))
+            _detailed_palette_cache = build_detailed_palette(textures)
         except FileNotFoundError as exc:
             _detailed_palette_error = str(exc)
     return _detailed_palette_cache
 
 
-def build_palette(mode: str, colors: tuple[str, ...] = ()):
-    if mode == "custom":
-        if not colors:
-            raise SettingsError("Pick at least one color for custom mode.")
-        return build_custom_palette(colors)
+_color_palettes: dict[tuple[str, ...], list] = {}
+
+
+def _color_palette(colors: tuple[str, ...]) -> list:
+    """Closest-average palette limited to `colors`, deduplicated after limiting (cached per color set)."""
+    raw = get_detailed_palette()
+    if raw is None:
+        raise FileNotFoundError(_detailed_palette_error)
+    if colors not in _color_palettes:
+        if len(_color_palettes) >= 8:
+            _color_palettes.clear()
+        _color_palettes[colors] = dedupe_by_color(restrict_palette(raw, colors))
+    return _color_palettes[colors]
+
+
+def build_palette(mode: str, colors: tuple[str, ...]):
+    """Flat palette for the plain and closest-average modes, limited to `colors`."""
     if mode == "color":
-        palette = get_detailed_palette()
-        if palette is None:
-            raise FileNotFoundError(_detailed_palette_error)
-        return palette
-    return build_all_palette()
+        return _color_palette(colors)
+    return build_custom_palette(colors)
 
 
 _shape_bank_cache = None
@@ -185,8 +198,9 @@ def get_shape_bank():
 
 def _make_grid(image, settings):
     """Returns (grid, candidate_count, flat_palette_or_None)."""
-    color_map = settings["color_map"] if settings["mode"] == "custom" else "nearest"
+    color_map = settings["color_map"] if settings["mode"] == "plain" else "nearest"
     common = dict(
+        dyes=settings["colors"],
         color_map=color_map,
         edge_amount=settings["edge_amount"], blocks_wide=settings["width"],
         auto_crop=settings["auto_crop"],
@@ -195,15 +209,17 @@ def _make_grid(image, settings):
         wood_faces=_shelf_faces(settings["woods"]) if settings["wood"] == MIXED_WOOD else None,
     )
     if settings["mode"] == "shape":
-        bank = get_shape_bank()
+        bank = restrict_bank(get_shape_bank(), settings["colors"])
         grid = image_to_slot_grid(
             image, settings["height"], None, shape_bank=bank,
             max_layers=settings["layers"], **common,
         )
         return grid, len(bank.entries), None
     palette = build_palette(settings["mode"], settings["colors"])
+    # "Color range scaling" places every pixel by brightness, so there's no error to spread.
+    dither = 0.0 if color_map == "scale" else settings["dither_strength"]
     grid = image_to_slot_grid(
-        image, settings["height"], palette, dither_strength=settings["dither_strength"],
+        image, settings["height"], palette, dither_strength=dither,
         pattern_alpha=_pattern_alpha() if settings["mode"] == "color" else None,
         max_layers=settings["layers"] if settings["mode"] == "color" else 1, **common,
     )
@@ -237,11 +253,16 @@ def _jar_status() -> dict:
     return {"available": True, "jar": jar.parent.name}
 
 
+MODES = ("shape", "color", "plain")
+# Older names: "detailed" became Closest Average; "custom" and "all" became Plain Banners.
+_MODE_ALIASES = {"detailed": "color", "custom": "plain", "all": "plain"}
+
+
 def _parse_settings(args) -> dict:
     mode = args.get("mode", "shape")
-    if mode == "detailed":  # the old name for closest-average mode
-        mode = "color"
-    if mode not in ("custom", "all", "color", "shape"):
+    all_colors = mode == "all"  # the old All Dyes mode: plain banners in every color
+    mode = _MODE_ALIASES.get(mode, mode)
+    if mode not in MODES:
         mode = "shape"
     try:
         edge_priority = float(args.get("edge_priority", 0))
@@ -299,7 +320,9 @@ def _parse_settings(args) -> dict:
             crop_offset.append(0.5)
 
     color_map = "scale" if args.get("color_map") == "scale" else "nearest"
-    colors = parse_dye_names(args.get("colors", ",".join(DEFAULT_CUSTOM_COLORS)), strict=False)
+    colors = tuple(DYE_COLORS) if all_colors else parse_dye_names(args.get("colors", ",".join(DYE_COLORS)), strict=False)
+    if not colors:
+        raise SettingsError("Pick at least one color.")
     return {
         "wood": wood, "woods": woods, "colors": colors, "color_map": color_map,
         "mode": mode, "height": height, "width": width, "lock_aspect": lock_aspect,
@@ -347,7 +370,7 @@ def index():
         version=__version__,
         wood_variants=WOOD_VARIANTS,
         dye_hexes=[_hex(c) for c in DYE_COLORS.values()],
-        default_colors=list(DEFAULT_CUSTOM_COLORS),
+        default_colors=list(DYE_COLORS),
         dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
     )

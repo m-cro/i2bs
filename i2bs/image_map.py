@@ -22,6 +22,7 @@ from .colors import WOOD_COLORS
 from .colors import DYE_COLORS
 from .palette import (
     MAX_LAYERS, PATCH_H, PATCH_W, TILE_H, TILE_W, PaletteEntry, ShapeBank, flat_face, flat_tile, palette_rgb_matrix,
+    restrict_bank, restrict_palette,
     render_entry_tile,
 )
 
@@ -304,6 +305,7 @@ def image_to_slot_grid(
     wood_faces: dict[str, np.ndarray] | None = None,
     max_layers: int = 1,
     pattern_alpha: dict[str, np.ndarray] | None = None,
+    dyes: tuple[str, ...] | None = None,
 ) -> SlotGrid:
     """`color_map` ("nearest" or "scale", flat palettes only): "nearest" snaps each
     pixel to the closest palette color; "scale" stretches the image's brightness
@@ -327,6 +329,9 @@ def image_to_slot_grid(
     where the extra layers bring it closer to the image: in shape mode closer
     pixel by pixel (following edges), and with a patterned flat palette
     (closest-average mode, which also needs `pattern_alpha`) closer in average color.
+
+    `dyes` limits every banner, stacked layers included, to those dye colors
+    (None: all 16). The palette or shape bank is filtered to match.
 
     `wood_faces` (wood name -> shelf_face) turns on mixed wood: each block gets
     whichever of those woods best matches the image where its frame shows
@@ -360,9 +365,12 @@ def image_to_slot_grid(
     if box != (0, 0, full_w, full_h):
         crop_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
 
+    allowed = np.array([dyes is None or n in dyes for n in DYE_COLORS])
     if shape_bank is not None:
+        if dyes is not None:
+            shape_bank = restrict_bank(shape_bank, dyes)
         grid = _shape_grid(
-            rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers,
+            rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers, allowed,
         )
         grid.crop_box, grid.crop_slack = crop_box, crop_slack
         grid.mean_error = wall_error(grid.shape_tiles, rgb_image)
@@ -370,6 +378,10 @@ def image_to_slot_grid(
             grid.woods = _pick_woods(rgb_image, block_cols, block_rows, wood_faces)
         return grid
 
+    if dyes is not None:
+        palette = restrict_palette(palette, dyes)
+    if not palette:
+        raise ValueError("no banners left to use: pick at least one dye color")
     pixels = _resize_blended(rgb_image, (slot_cols, block_rows), edge_amount).reshape(-1, 3)
 
     palette_matrix = palette_rgb_matrix(palette)
@@ -381,7 +393,7 @@ def image_to_slot_grid(
     dither_strength = max(0.0, min(1.0, dither_strength))
     layering = None
     if max_layers > 1 and pattern_alpha and any(e.layers for e in palette):
-        layering = _AverageLayers(palette, pattern_alpha, max_layers)
+        layering = _AverageLayers(palette, pattern_alpha, max_layers, allowed)
     if dither_strength > 0:
         result = _dither_indices(pixels, slot_cols, block_rows, palette_matrix, strength=dither_strength,
                                  layering=layering)
@@ -438,6 +450,7 @@ _LAYER_STARTS = 6
 
 def _stack_layers(
     target: np.ndarray, current: np.ndarray, alphas: np.ndarray, budget: np.ndarray, used: np.ndarray,
+    allowed: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
     """Greedily stack up to `extra` pattern layers on each banner.
 
@@ -450,7 +463,8 @@ def _stack_layers(
     layers added to each banner. `used` (S, K) marks the patterns already on each
     banner: a pattern is never stacked twice, since a later copy covers exactly the
     same pixels and makes the earlier one pointless (and at this reduced resolution
-    a repeat can look like a small gain that isn't real). Returns (new banners,
+    a repeat can look like a small gain that isn't real). `allowed` (16,) limits the
+    dyes a layer may use (None: all). Returns (new banners,
     added (pattern index, dye index) layers per slot)."""
     dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
     dye_sq = (dye ** 2).sum(axis=1)
@@ -479,6 +493,8 @@ def _stack_layers(
                + dye_sq[None, None, :] * a_sum2[None, :, None]
                - 2 * np.einsum("nzk,cz->nkc", a2C, dye) + a2CC[:, :, None])        # (n, K, 16)
         new[used[active]] = np.inf
+        if allowed is not None:
+            new[:, :, ~allowed] = np.inf
         flat = new.reshape(n, -1)
         best = flat.argmin(axis=1)
         gain = err - flat[np.arange(len(active)), best]
@@ -509,8 +525,10 @@ class _AverageLayers:
     so this works on the full-resolution banner front and is exact. A pattern is
     never stacked twice on one banner (the later copy would just hide the earlier)."""
 
-    def __init__(self, palette: list[PaletteEntry], pattern_alpha: dict[str, np.ndarray], max_layers: int):
+    def __init__(self, palette: list[PaletteEntry], pattern_alpha: dict[str, np.ndarray], max_layers: int,
+                 allowed: np.ndarray | None = None):
         self.palette, self.pattern_alpha = palette, pattern_alpha
+        self.allowed = np.ones(len(DYE_COLORS), dtype=bool) if allowed is None else allowed  # (16,) dyes a layer may use
         self.max_layers = min(max_layers, MAX_LAYERS)
         self.names = list(pattern_alpha)
         self.index = {n: i for i, n in enumerate(self.names)}
@@ -568,6 +586,7 @@ class _AverageLayers:
                        + self.coverage[None, :, None, None] * self.dye[None, None, :, :])   # (n, K, 16, 3)
                 dist = np.sqrt(((new - target[idx][:, None, None, :]) ** 2).sum(axis=3))
                 dist[used[idx]] = np.inf
+                dist[:, :, ~self.allowed] = np.inf
                 dist = dist.reshape(n, -1)
                 best = dist.argmin(axis=1)
                 cur = np.sqrt(((avg[idx] - target[idx]) ** 2).sum(axis=1))
@@ -610,7 +629,7 @@ class _AverageLayers:
 
 def _shape_grid(
     rgb_image: Image.Image, bank: ShapeBank, block_cols: int, block_rows: int, slot_cols: int,
-    edge_amount: float, max_layers: int = 1,
+    edge_amount: float, max_layers: int = 1, allowed: np.ndarray | None = None,
 ) -> SlotGrid:
     """Match each slot's patch of the source image to the banner that looks most like it.
 
@@ -666,7 +685,7 @@ def _shape_grid(
                 budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
                 used = start_used[starts.reshape(-1)].copy()
                 final, added = _stack_layers(target, cand[starts.reshape(-1)].reshape(len(target), -1, 3),
-                                             layer_alphas, budget, used)
+                                             layer_alphas, budget, used, allowed)
                 pick = ((target - final) ** 2).sum(axis=(1, 2)).reshape(len(slots), m).argmin(axis=1)
                 for i, s in enumerate(slots):
                     layers = added[i * m + pick[i]]

@@ -28,9 +28,6 @@ DYE_COLORS: dict[str, tuple[int, int, int]] = {
     "black": (29, 29, 33),
 }
 
-# Starting selection for "custom" mode (red, green and blue dyes).
-DEFAULT_CUSTOM_COLORS = ("red", "green", "blue")
-
 
 def _parse_names(value, valid, kind: str, strict: bool) -> tuple[str, ...]:
     if value is None:

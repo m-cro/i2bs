@@ -1,16 +1,17 @@
 """Build the selectable color palettes.
 
-"custom"   -> plain banners in only the dye colors the user picked.
-"all"      -> the 16 plain dye-color banners.
+"plain"    -> (Plain Banners; "custom" and "all" in older versions) one plain
+              banner per selected dye color.
 "color"    -> (Closest Average; "detailed" in older versions) 16 base colors x
               pattern x 16 pattern colors, each as its average color over the
               banner's front; image_map stacks more layers onto these where
               they bring a banner's average color closer.
+"shape"    -> (Shape-Matched) the ShapeBank below.
 
 Each palette entry carries enough information to build the actual item
 NBT for that banner (base color, and optionally its pattern layers + their colors).
-Shape-matched builds can stack up to MAX_LAYERS pattern layers per banner (see
-image_map._shape_grid); the other modes use one.
+Every mode can be limited to a set of dye colors (restrict_palette,
+restrict_bank); stacked layers keep to the same set.
 """
 
 from __future__ import annotations
@@ -90,6 +91,18 @@ def dedupe_by_color(entries: list[PaletteEntry]) -> list[PaletteEntry]:
     return list(seen.values())
 
 
+def entry_dyes(entry: PaletteEntry) -> set[str]:
+    """Every dye a banner needs: its base color and the color of each pattern layer."""
+    return {entry.base_color, *(color for _, color in entry.layers)}
+
+
+def restrict_palette(entries: list[PaletteEntry], dyes) -> list[PaletteEntry]:
+    """Only the banners made entirely from `dyes`. Restrict before dedupe_by_color, so a color
+    whose first representative uses another dye can still come from an allowed combination."""
+    allowed = set(dyes)
+    return [e for e in entries if entry_dyes(e) <= allowed]
+
+
 def palette_rgb_matrix(entries: list[PaletteEntry]) -> np.ndarray:
     return np.array([e.rgb for e in entries], dtype=np.float64)
 
@@ -125,6 +138,26 @@ class ShapeBank:
     tiles: np.ndarray     # (N, TILE_H, TILE_W, 3) uint8
     # For stacking extra layers: each pattern's coverage at full face resolution, (FACE_H, FACE_W) 0..1.
     pattern_alpha: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+_restricted_banks: dict[tuple[int, frozenset], ShapeBank] = {}
+
+
+def restrict_bank(bank: ShapeBank, dyes) -> ShapeBank:
+    """The shape bank limited to banners made entirely from `dyes` (cached: previews ask often)."""
+    allowed = frozenset(dyes)
+    if allowed >= set(DYE_COLORS):
+        return bank
+    key = (id(bank), allowed)
+    if key not in _restricted_banks:
+        keep = np.array([entry_dyes(e) <= allowed for e in bank.entries])
+        if len(_restricted_banks) >= 8:
+            _restricted_banks.clear()
+        _restricted_banks[key] = ShapeBank(
+            entries=[e for e, k in zip(bank.entries, keep) if k], patches=bank.patches[keep],
+            tiles=bank.tiles[keep], pattern_alpha=bank.pattern_alpha,
+        )
+    return _restricted_banks[key]
 
 
 def _reduce_face(face: np.ndarray) -> np.ndarray:
