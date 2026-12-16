@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install ".[dev]"
+      # Editable so the C extension is built in-tree, where pytest imports i2bs from.
+      - run: python -m pip install -e ".[dev]"
       # CI has no Minecraft install, so this also covers the "no client jar" paths.
       - run: python -m pytest -q -W error::DeprecationWarning

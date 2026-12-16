@@ -4,9 +4,16 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from i2bs import _native, web
+from i2bs import web
 from i2bs.image_map import _AverageLayers, _dither_indices, _nearest_k, _stack_layers
 from i2bs.palette import PaletteEntry, build_all_palette
+
+try:
+    from i2bs import _native
+except ImportError:  # extension not built; the package falls back to pure Python
+    _native = None
+
+needs_native = pytest.mark.skipif(_native is None, reason="i2bs._native C extension not built")
 
 
 @pytest.fixture()
@@ -71,6 +78,7 @@ def test_security_headers_present(client):
     assert "frame-ancestors 'none'" in res.headers["Content-Security-Policy"]
 
 
+@needs_native
 def test_native_dither_matches_python(monkeypatch):
     rng = np.random.default_rng(7)
     pixels = rng.uniform(0, 255, (12 * 9, 3))
@@ -85,6 +93,7 @@ def test_native_dither_matches_python(monkeypatch):
     assert np.array_equal(native_out, py_out)
 
 
+@needs_native
 def test_native_top_k_matches_numpy():
     rng = np.random.default_rng(11)
     mat_f32 = rng.uniform(-1000, 1000, (20, 150)).astype(np.float32)

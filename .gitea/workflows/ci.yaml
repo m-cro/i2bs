@@ -19,7 +19,8 @@ jobs:
           python-version: "3.13"
           cache: pip
       - name: Install dependencies
-        run: python -m pip install ".[dev]"
+        # Editable so the C extension is built in-tree, where pytest imports i2bs from.
+        run: python -m pip install -e ".[dev]"
       # CI has no Minecraft install, so this also covers the "no client jar" paths.
       - name: Unit tests
         run: python -m pytest -q -W error::DeprecationWarning

@@ -17,7 +17,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - run: python -m pip install build ".[dev]"
+      # Editable so the C extension is built in-tree, where pytest imports i2bs from.
+      - run: python -m pip install build -e ".[dev]"
       - run: python -m pytest -q
       - run: python -m build
       - uses: actions/upload-artifact@v4
