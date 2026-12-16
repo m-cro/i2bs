@@ -550,9 +550,12 @@ async function compressImage(file) {
       meta.blocks = await metadataBlocks(meta.kind, meta.raw);
     }
     const nw = source.naturalWidth || source.width, nh = source.naturalHeight || source.height;
-    let scale = canvasFits(nw, nh) ? 1 : Math.min(1, Math.sqrt(IOS_CANVAS_PIXELS / (nw * nh)));
+    let scale = nw * nh <= IOS_CANVAS_PIXELS || canvasFits(nw, nh) ? 1 : Math.min(1, Math.sqrt(IOS_CANVAS_PIXELS / (nw * nh)));
     if (scale < 1 && !mustShrink) return null;  // it already fits: don't trade resolution for size
     const type = meta.kind === 'jpeg' ? 'image/jpeg' : 'image/png';
+    if (mustShrink && meta.kind === 'png' && file.size > SHRINK_TARGET * 1.5) {
+      scale = Math.min(scale, Math.sqrt(SHRINK_TARGET / file.size) * 1.1);
+    }
     // Lower JPEG quality before resolution: big builds sample up to ~9000 px across
     const qualities = meta.kind === 'jpeg' ? [0.92, 0.85, 0.75] : [undefined];
     for (let attempt = 0; attempt < 8; attempt++) {

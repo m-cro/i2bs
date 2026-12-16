@@ -862,17 +862,22 @@ async function uploadFile(file) {
   $('previewImg').removeAttribute('src');
   ['statBlocks', 'statBanners', 'statPalette'].forEach(id => { $(id).textContent = '–'; });
   show($('previewPlaceholder'), false); show($('previewContent'), true); show($('changeImageBtn'), true);
-  showPreviewBusy(true); $('previewStatus').textContent = 'Compressing…';
-
-  const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
-  if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
-  const upload = compressed || file;
-  // The server refuses anything over the limit too; this just says so sooner.
-  if (upload.size > SHRINK_TARGET) {
-    resetToEmptyState();
-    return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
+  showPreviewBusy(true);
+  let upload = file;
+  if (file.size > SHRINK_TARGET) {
+    $('previewStatus').textContent = 'Compressing…';
+    const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
+    if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
+    if (compressed) {
+      upload = compressed;
+      if (!$('originalImg').naturalWidth) showLocalImage(compressed);  // a converted HEIC/TIFF can be shown now
+    }
+    // The server refuses anything over the limit too; this just says so sooner.
+    if (upload.size > SHRINK_TARGET) {
+      resetToEmptyState();
+      return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
+    }
   }
-  if (compressed && !$('originalImg').naturalWidth) showLocalImage(compressed);  // a converted HEIC/TIFF can be shown now
   $('previewStatus').textContent = 'Uploading…';
   const fd = new FormData();
   fd.append('image', upload, upload.name || 'pasted-image.png');

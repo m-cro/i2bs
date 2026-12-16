@@ -608,6 +608,12 @@ def _png_data_url(img: Image.Image) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _thumb_data_url(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _hex(rgb):
     return "#%02x%02x%02x" % rgb
 
@@ -672,8 +678,8 @@ def api_upload():
             token=token,
             width=image.width,
             height=image.height,
-            thumbnail=_png_data_url(thumb),
-            suggested_wood=_nearest_wood(_background_rgb(image)),
+            thumbnail=_thumb_data_url(thumb),
+            suggested_wood=_nearest_wood(_background_rgb(thumb)),
         )
 
 
