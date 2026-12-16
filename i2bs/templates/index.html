@@ -639,13 +639,57 @@ const isMixedWood = () => $('woodSelect').value === 'mixed';
 const needsColors = () => selectedColors().length === 0 || (isMixedWood() && selectedWoods().length === 0);
 const refreshGenerateEnabled = () => { $('generateBtn').disabled = !state.token || needsColors(); };
 
-// fetch + JSON that never surfaces a raw parse error (proxies / crashes can return HTML)
-async function api(url, opts) {
+// ---- timing reports: how long each step took on the visitor's side, sent to the
+// server's activity log in batches (only when the server keeps one) ----
+const REPORT_TIMINGS = {{ report_timings|tojson }};
+const timingQueue = [];
+let timingTimer = null;
+function reportTiming(ev) {
+  if (!REPORT_TIMINGS) return;
+  for (const k in ev) if (typeof ev[k] === 'number') ev[k] = Math.round(ev[k]);
+  timingQueue.push(ev);
+  if (timingQueue.length >= 20) flushTimings();
+  else if (!timingTimer) timingTimer = setTimeout(flushTimings, 10000);
+}
+function flushTimings() {
+  clearTimeout(timingTimer); timingTimer = null;
+  if (!timingQueue.length) return;
+  const body = JSON.stringify({ events: timingQueue.splice(0, 50) });
+  // text/plain: a beacon with any other type can be refused by the browser
+  if (!(navigator.sendBeacon && navigator.sendBeacon('/api/metrics', new Blob([body], { type: 'text/plain' })))) {
+    fetch('/api/metrics', { method: 'POST', body, keepalive: true }).catch(() => {});
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushTimings(); });
+window.addEventListener('pagehide', flushTimings);
+function reportPageLoad() {
+  const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+  if (!nav) return;
+  reportTiming({ event: 'page', ttfb_ms: nav.responseStart, dom_ms: nav.domContentLoadedEventEnd,
+                 load_ms: nav.loadEventEnd, bytes: nav.transferSize });
+}
+if (document.readyState === 'complete') setTimeout(reportPageLoad, 0);
+else window.addEventListener('load', () => setTimeout(reportPageLoad, 0));  // loadEventEnd is set once load handlers finish
+
+// The server's own time for a request, from its Server-Timing header.
+function serverMs(res) {
+  const m = /(?:^|,)\s*total;dur=([\d.]+)/.exec(res.headers.get('Server-Timing') || '');
+  return m ? Number(m[1]) : undefined;
+}
+
+// fetch + JSON that never surfaces a raw parse error (proxies / crashes can return HTML).
+// `timing`, if given, gets request_ms (send to whole response), server_ms and status.
+async function api(url, opts, timing) {
   let res;
+  const t0 = performance.now();
   try { res = await fetch(url, opts); }
-  catch (e) { if (e.name === 'AbortError') throw e; throw new Error("Can't reach the i2bs server. Is it still running?"); }
+  catch (e) {
+    if (timing) Object.assign(timing, { request_ms: performance.now() - t0, status: 0 });
+    if (e.name === 'AbortError') throw e; throw new Error("Can't reach the i2bs server. Is it still running?");
+  }
   let data = null;
   try { data = await res.json(); } catch (_) { /* non-JSON body */ }
+  if (timing) Object.assign(timing, { request_ms: performance.now() - t0, server_ms: serverMs(res), status: res.status });
   if (!res.ok) {
     const err = new Error((data && data.error) || `Request failed (${res.status})`);
     err.status = res.status; err.retryAfter = Number(res.headers.get('Retry-After')) || 0;
@@ -853,6 +897,8 @@ async function uploadFile(file) {
   // Show the image straight away, from the file itself; the banner preview follows once it's uploaded.
   resetToEmptyState();
   const mySeq = uploadSeq;
+  const t0 = performance.now();
+  const timing = { event: 'upload', original_bytes: file.size };
   showLocalImage(file);
   $('fileName').textContent = file.name || 'Pasted image'; $('fileName').title = file.name || '';
   $('fileDims').textContent = '';
@@ -866,7 +912,9 @@ async function uploadFile(file) {
   let upload = file;
   if (file.size > SHRINK_TARGET) {
     $('previewStatus').textContent = 'Compressing…';
+    const tc = performance.now();
     const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
+    timing.compress_ms = performance.now() - tc;
     if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
     if (compressed) {
       upload = compressed;
@@ -881,8 +929,10 @@ async function uploadFile(file) {
   $('previewStatus').textContent = 'Uploading…';
   const fd = new FormData();
   fd.append('image', upload, upload.name || 'pasted-image.png');
+  timing.bytes = upload.size;
   try {
-    const data = await api('/api/upload', { method: 'POST', body: fd });
+    const data = await api('/api/upload', { method: 'POST', body: fd }, timing);
+    reportTiming({ ...timing, token: data.token, total_ms: performance.now() - t0 });
     if (mySeq !== uploadSeq) return;
     showPreviewBusy(false); $('previewStatus').textContent = '';
     state.token = data.token; state.cropRect = null; state.cropBox = null;
@@ -897,6 +947,7 @@ async function uploadFile(file) {
     refreshGenerateEnabled(); $('generateStatus').textContent = '';
     updateWoodSuggestion(); schedulePreview(0);
   } catch (err) {
+    if ('status' in timing) reportTiming({ ...timing, total_ms: performance.now() - t0 });
     if (mySeq !== uploadSeq) return;
     resetToEmptyState(); showUploadError(err.message);
   }
@@ -940,6 +991,8 @@ async function runPreview() {
   // both): ask again once it's back, with whatever the settings are by then.
   if (previewBusy) { previewAgain = true; return; }
   previewBusy = true;
+  const t0 = performance.now();
+  const timing = { event: 'preview', token: state.token };
   previewAbort = new AbortController();
   const s = currentSettings();
   $('heightVal').textContent = s.height;
@@ -957,11 +1010,16 @@ async function runPreview() {
   if (!s.lock_aspect) params.set('width', s.width);
   if (state.cropRect) ['crop_l', 'crop_t', 'crop_r', 'crop_b'].forEach((k, i) => params.set(k, state.cropRect[i]));
   try {
-    const data = await api('/api/preview?' + params.toString(), { signal: previewAbort.signal });
+    const data = await api('/api/preview?' + params.toString(), { signal: previewAbort.signal }, timing);
     if (mySeq !== previewSeq) return;
     if (s.lock_aspect) { $('widthRange').value = data.block_cols; $('widthVal').textContent = data.block_cols; }
     drawCropWindow(data.crop_box || null);
     $('previewImg').src = data.preview;
+    timing.bytes = data.preview.length;
+    const td = performance.now();
+    $('previewImg').decode().then(
+      () => reportTiming({ ...timing, decode_ms: performance.now() - td, total_ms: performance.now() - t0 }),
+      () => reportTiming({ ...timing, total_ms: performance.now() - t0 }));
     $('statBlocks').textContent = `${data.block_cols} × ${data.block_rows}`;
     $('statBanners').textContent = `${data.banner_cols} × ${data.block_rows}`;
     $('statPalette').textContent = data.banners_used;
@@ -973,6 +1031,7 @@ async function runPreview() {
     $('previewImg').classList.remove('stale');
   } catch (err) {
     if (err.name === 'AbortError' || mySeq !== previewSeq) return;
+    if ('status' in timing) reportTiming({ ...timing, total_ms: performance.now() - t0 });
     if ((err.status === 429 || err.status === 503) && err.retryAfter) {  // busy or rate-limited: try again soon
       $('previewStatus').textContent = 'Server busy, retrying…';
       schedulePreview(Math.min(err.retryAfter, 60) * 1000);
@@ -1056,6 +1115,8 @@ $('generateBtn').addEventListener('click', async () => {
   $('downloads').innerHTML = '';
   $('generateBtn').disabled = true;
   $('generateStatus').innerHTML = '<span class="spinner"></span>Generating…';
+  const t0 = performance.now();
+  const timing = { event: 'generate', token: state.token };
   try {
     const data = await api('/api/generate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1063,7 +1124,7 @@ $('generateBtn').addEventListener('click', async () => {
         token: state.token, ...s, formats,
         ...(state.cropRect ? { crop_l: state.cropRect[0], crop_t: state.cropRect[1], crop_r: state.cropRect[2], crop_b: state.cropRect[3] } : {}),
       }),
-    });
+    }, timing);
     const esc = (t) => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     $('downloads').innerHTML = `<div class="done">Done &mdash; ${data.block_cols} × ${data.block_rows} blocks. Files downloaded; grab them again here:</div>` +
       data.files.map(f => `<a href="${esc(f.url)}" download>&darr; .${esc(f.format)}<small>${esc(f.name)}</small></a>`).join('');
@@ -1078,6 +1139,7 @@ $('generateBtn').addEventListener('click', async () => {
     $('generateError').textContent = err.message; show($('generateError'), true);
     $('generateStatus').textContent = '';
   } finally {
+    if ('status' in timing) reportTiming({ ...timing, total_ms: performance.now() - t0 });
     refreshGenerateEnabled();
   }
 });

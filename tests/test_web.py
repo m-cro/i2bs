@@ -1,4 +1,5 @@
 import io
+import json
 import re
 
 import pytest
@@ -367,3 +368,89 @@ def test_inline_css_and_js_are_minified(client):
     assert "\n  " not in style and "/*" not in style
     assert "\n\n" not in script and "// " not in script.replace("https://", "").replace("http://", "")
     assert "const JAR=" in script or "const JAR =" in script  # server-filled values survive
+
+
+def _activity(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == "i2bs.activity"]
+
+
+def test_activity_log_records_each_step(client, caplog, monkeypatch):
+    monkeypatch.setattr(web, "LOG_IPS", False)
+    caplog.set_level("INFO", logger="i2bs.activity")
+    client.get("/")
+    token = _upload(client)
+    client.get("/api/preview", query_string={"token": token, "mode": "plain", "height": 2})
+    res = client.post("/api/generate", json={"token": token, "mode": "plain", "height": 2, "formats": ["schem"]})
+    client.get(res.get_json()["files"][0]["url"])
+    client.get("/api/status")  # not activity
+    lines = _activity(caplog)
+    assert [l.split()[0] for l in lines] == ["event=page", "event=upload", "event=preview", "event=generate", "event=download"]
+    upload = lines[1]
+    assert f"token={token}" in upload and "size=60x40" in upload and "name=My_Photo_1" in upload
+    assert "mode=plain" in lines[2] and "blocks=" in lines[2] and "status=200" in lines[2]
+    assert "formats=schem" in lines[3]
+    assert "127.0.0.1" not in " ".join(lines)  # addresses are hashed by default
+    assert len({l.split()[1] for l in lines}) == 1  # but the same visitor keeps the same id
+
+
+def test_activity_log_records_errors_and_refusals(client, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="i2bs.activity")
+    monkeypatch.setattr(web, "LOG_IPS", True)
+    client.get("/api/preview", query_string={"token": "nope\nfake=1"})
+    client.post("/api/status", headers={"Sec-Fetch-Site": "cross-site"})
+    lines = _activity(caplog)
+    assert lines[0].startswith("event=preview visitor=127.0.0.1 status=404")
+    assert "token=" not in lines[0] and "\n" not in lines[0]
+    assert lines[1].startswith("event=refused") and "status=403" in lines[1] and "path=/api/status" in lines[1]
+
+
+def test_activity_log_can_be_turned_off(client, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="i2bs.activity")
+    monkeypatch.setattr(web, "ACTIVITY_LOG_ON", False)
+    _upload(client)
+    assert _activity(caplog) == []
+
+
+def test_server_timing_breaks_down_server_time(client, caplog):
+    caplog.set_level("INFO", logger="i2bs.activity")
+    token = _upload(client)
+    res = client.get("/api/preview", query_string={"token": token, "mode": "plain", "height": 2})
+    timing = res.headers["Server-Timing"]
+    for phase in ("wait", "grid", "render", "encode", "work", "total"):
+        assert re.search(rf"(^|, ){phase};dur=[\d.]+", timing), timing
+    preview_line = _activity(caplog)[-1]
+    assert all(f"{p}_ms=" in preview_line for p in ("wait", "grid", "render", "encode", "work"))
+    upload_line = _activity(caplog)[-2]
+    assert "decode_ms=" in upload_line and "thumb_ms=" in upload_line
+
+
+def test_client_timings_are_logged(client, caplog):
+    caplog.set_level("INFO", logger="i2bs.activity")
+    token = _upload(client)
+    res = client.post("/api/metrics", data=json.dumps({"events": [
+        {"event": "preview", "token": token, "request_ms": 250.4, "server_ms": 180, "decode_ms": 12, "total_ms": 270,
+         "evil": "x\nevent=fake", "status": 200},
+        {"event": "page", "ttfb_ms": 40, "dom_ms": 120, "load_ms": 300, "bytes": 51234},
+        {"event": "bogus", "request_ms": 1},
+        {"event": "upload", "request_ms": "lots", "compress_ms": 1e99},
+    ]}), content_type="text/plain")
+    assert res.status_code == 204
+    lines = _activity(caplog)
+    client_lines = [l for l in lines if l.startswith("event=client-")]
+    assert len(client_lines) == 3
+    preview = client_lines[0]
+    assert f"token={token}" in preview
+    for part in ("request_ms=250", "server_ms=180", "net_ms=70", "decode_ms=12", "total_ms=270", "status=200"):
+        assert part in preview
+    assert "evil" not in preview and "fake" not in preview
+    assert "ttfb_ms=40" in client_lines[1] and "bytes=51234" in client_lines[1]
+    assert "request_ms" not in client_lines[2] and "compress_ms=10000000000" in client_lines[2]
+    assert not any(l.startswith("event=page") and "status=204" in l for l in lines)  # the report itself isn't logged
+
+
+def test_client_timings_ignored_when_log_off(client, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="i2bs.activity")
+    monkeypatch.setattr(web, "ACTIVITY_LOG_ON", False)
+    res = client.post("/api/metrics", json={"events": [{"event": "page", "ttfb_ms": 1}]})
+    assert res.status_code == 204 and _activity(caplog) == []
+

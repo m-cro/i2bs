@@ -1,3 +1,4 @@
+# Copy to docker-compose.yml (which git ignores) and adjust it for your deployment.
 services:
   web:
     build: .
@@ -18,6 +19,10 @@ services:
        I2BS_CLIENT_IP_HEADER: "CF-Connecting-IP"
        # I2BS_BUSY_SLOTS: "4"            # CPU-heavy jobs at once, for everyone together
        # I2BS_SESSION_MEMORY_MB: "1024"  # memory for uploaded images between requests
+       # Activity log (docker compose logs): visitors appear as a hash of their address.
+       # I2BS_LOG_KEY: "some-secret"  # keep those hashes the same across restarts
+       # I2BS_LOG_IPS: "1"            # log the addresses themselves
+       # I2BS_ACTIVITY_LOG: "0"       # turn the activity log off
     # Hardening: nothing in the image needs to be writable but the uploads and /tmp,
     # no Linux capabilities, and caps on memory, CPU and processes.
     read_only: true
@@ -30,3 +35,9 @@ services:
     cpus: 4
     pids_limit: 256
     restart: unless-stopped
+    # Rotate the container's logs (the activity log writes a line per preview).
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "10"

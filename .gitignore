@@ -24,3 +24,6 @@ assets/
 
 # Saved uploads (Docker bind mount)
 /uploads/
+
+# Local Docker deployment settings; docker-compose.example.yml is the template
+/docker-compose.yml

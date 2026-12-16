@@ -19,6 +19,15 @@ Flow: upload the image once (/api/upload), then the frontend re-requests
 a live preview (/api/preview) every time a setting changes, without
 re-uploading. Schematic files are only written on explicit request
 (/api/generate), since that's a heavier, deliberate action.
+
+Activity log: one line per page view, upload, preview, generate and download (and
+per refused request), on the "i2bs.activity" logger, in key=value form. Visitors
+appear as a short keyed hash of their address unless --log-ips is given; set
+$I2BS_LOG_KEY to keep the hashes the same across restarts. --no-activity-log (or
+$I2BS_ACTIVITY_LOG=0) turns it off.
+Lines carry timings too: the server's per step (also sent as a Server-Timing
+header), and the page's own, which it reports in batches to /api/metrics
+(event=client-...): compressing, each request and its network share, decoding.
 """
 
 from __future__ import annotations
@@ -26,6 +35,8 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
+import hmac
 import io
 import logging
 import math
@@ -83,6 +94,35 @@ MAX_IMAGE_PIXELS = 100_000_000  # refuse decompression-bomb images before decodi
 TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
 
 log = logging.getLogger("i2bs")
+activity_log = logging.getLogger("i2bs.activity")
+
+# ---- activity log ----
+ACTIVITY_LOG_ENV_VAR = "I2BS_ACTIVITY_LOG"
+LOG_IPS_ENV_VAR = "I2BS_LOG_IPS"
+LOG_KEY_ENV_VAR = "I2BS_LOG_KEY"
+ACTIVITY_LOG_ON = True
+LOG_IPS = False  # False: log a keyed hash of the visitor's address, not the address itself
+_log_key = os.environ.get(LOG_KEY_ENV_VAR, "").encode() or secrets.token_bytes(16)
+# Endpoints logged on every request; others only when refused (403, 429, 503).
+_ACTIVITY_EVENTS = {
+    "index": "page", "api_upload": "upload", "api_preview": "preview",
+    "api_generate": "generate", "download": "download",
+}
+# What the page may report about its own timings (/api/metrics): the kinds of event,
+# and the numbers each may carry (milliseconds, or bytes). Anything else is dropped.
+CLIENT_EVENTS = ("page", "upload", "preview", "generate")
+CLIENT_FIELDS = (
+    "ttfb_ms", "dom_ms", "load_ms",  # page: first byte, DOM ready, fully loaded (from navigation start)
+    "compress_ms",  # upload: compressing in the browser
+    "request_ms",  # the request, from sending it to having the whole response
+    "server_ms",  # of that, time in the server (from its Server-Timing header)
+    "decode_ms",  # showing the result: decoding the preview image
+    "total_ms",  # the whole step as the visitor sees it
+    "bytes", "original_bytes", "status",
+)
+MAX_CLIENT_EVENTS = 50
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_LOGFMT_PLAIN = re.compile(r"^[A-Za-z0-9._:/,x+-]*$")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # bigger JPEGs and PNGs get shrunk in the browser first
 
@@ -102,6 +142,7 @@ RATES = {  # per visitor: burst, then this many per second
     "upload": Rate(10, 1 / 20),
     "preview": Rate(120, 2.0),
     "generate": Rate(20, 1 / 6),
+    "metrics": Rate(20, 0.5),  # the page's timing reports, sent in batches
     # Seconds spent on CPU-heavy work (a big shape-matched preview can take a
     # minute): up to 5 minutes at once, then 30 seconds a minute.
     "work": Rate(300, 0.5),
@@ -112,8 +153,9 @@ _RATE_MESSAGES = {
     "upload": "Too many uploads. Wait a little before uploading another image.",
     "preview": "Too many previews. Wait a moment and try again.",
     "generate": "Too many schematics generated. Wait a little before generating another.",
+    "metrics": "Too many timing reports.",
 }
-_RATE_LIMITED_ENDPOINTS = {"api_upload": "upload", "api_preview": "preview", "api_generate": "generate"}
+_RATE_LIMITED_ENDPOINTS = {"api_upload": "upload", "api_preview": "preview", "api_generate": "generate", "api_metrics": "metrics"}
 rate_limiter = RateLimiter()
 # Decoding uploads, previews and writing schematics: this many at once in all, a few per visitor.
 busy = BusyLimiter(slots=min(4, os.cpu_count() or 1), per_client=2, wait=20)
@@ -140,6 +182,9 @@ def _client_ip() -> str | None:
 @app.before_request
 def _guard_request():
     g.client = client_key(_client_ip())
+    g.started = time.monotonic()
+    g.activity = {}
+    g.timings = {}  # phase -> ms, for the log and the Server-Timing header
     # Every POST comes from the page itself; refuse ones another site's page sends.
     if request.method == "POST" and request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
         return jsonify(error="Cross-site requests aren't allowed."), 403
@@ -158,13 +203,36 @@ def _heavy():
     client = getattr(g, "client", "unknown")
     if RATE_LIMITS_ON:
         rate_limiter.check(client, "work", RATES["work"], _RATE_MESSAGES["work"], cost=0)
-    with busy.slot(client):
-        start = time.monotonic()
-        try:
-            yield
-        finally:
-            if RATE_LIMITS_ON:
-                rate_limiter.charge(client, "work", RATES["work"], time.monotonic() - start)
+    queued = time.monotonic()
+    try:
+        with busy.slot(client):
+            start = time.monotonic()
+            _record_timing("wait", start - queued)
+            try:
+                yield
+            finally:
+                _record_timing("work", time.monotonic() - start)
+                if RATE_LIMITS_ON:
+                    rate_limiter.charge(client, "work", RATES["work"], time.monotonic() - start)
+    except Limited:
+        _record_timing("wait", time.monotonic() - queued)  # gave up waiting for a slot
+        raise
+
+
+def _record_timing(phase: str, seconds: float) -> None:
+    timings = getattr(g, "timings", None)
+    if timings is not None:
+        timings[phase] = round(timings.get(phase, 0.0) + seconds * 1000, 1)
+
+
+@contextmanager
+def _phase(name: str):
+    """Time one step of a request (decoding, rendering...) for the activity log and Server-Timing."""
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        _record_timing(name, time.monotonic() - start)
 
 
 @app.errorhandler(Limited)
@@ -173,6 +241,74 @@ def _limited(exc: Limited):
     res.status_code = exc.status
     res.headers["Retry-After"] = str(exc.retry_after)
     return res
+
+
+def _note(**fields) -> None:
+    """Add details to this request's activity log line."""
+    activity = getattr(g, "activity", None)
+    if activity is not None:
+        activity.update(fields)
+
+
+def _visitor_id(client: str) -> str:
+    if LOG_IPS:
+        return client
+    return hmac.new(_log_key, client.encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def _logfmt(value) -> str:
+    text = str(value)
+    if _LOGFMT_PLAIN.match(text) and text:
+        return text
+    text = _CONTROL_CHARS.sub(" ", text)[:200]  # one line per entry, whatever a visitor sends
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _server_ms() -> float | None:
+    return round((time.monotonic() - g.started) * 1000, 1) if "started" in g else None
+
+
+@app.after_request
+def _server_timing(response: Response) -> Response:
+    """How long the server spent, in total and per step, for the page's own timing reports
+    (and the browser's developer tools)."""
+    if request.path.startswith("/api/") or request.endpoint in ("index", "download"):
+        parts = [f"{name};dur={ms}" for name, ms in getattr(g, "timings", {}).items()]
+        total = _server_ms()
+        if total is not None:
+            parts.append(f"total;dur={total}")
+        if parts:
+            response.headers["Server-Timing"] = ", ".join(parts)
+    return response
+
+
+@app.after_request
+def _log_activity(response: Response) -> Response:
+    if not ACTIVITY_LOG_ON:
+        return response
+    if request.endpoint == "api_metrics":
+        return response  # it logs the page's own reports itself
+    event = _ACTIVITY_EVENTS.get(request.endpoint)
+    if event is None:
+        if response.status_code not in (403, 429, 503):
+            return response
+        event = "refused"
+    fields = {
+        "event": event,
+        "visitor": _visitor_id(getattr(g, "client", None) or "unknown"),
+        "status": response.status_code,
+        "ms": round(_server_ms()) if "started" in g else None,
+    }
+    if event == "refused":
+        fields["path"] = request.path
+    fields.update(getattr(g, "activity", {}))
+    fields.update({f"{name}_ms": round(ms) for name, ms in getattr(g, "timings", {}).items()})
+    if response.status_code >= 400 and response.is_json:
+        error = (response.get_json(silent=True) or {}).get("error")
+        if error:
+            fields["error"] = error
+    activity_log.info("%s", " ".join(f"{k}={_logfmt(v)}" for k, v in fields.items() if v is not None))
+    return response
 
 
 _PAGE_CSP = (
@@ -618,6 +754,17 @@ def _hex(rgb):
     return "#%02x%02x%02x" % rgb
 
 
+def _token_for_log(token) -> str | None:
+    return token if isinstance(token, str) and TOKEN_RE.match(token) else None
+
+
+def _settings_for_log(settings: dict) -> dict:
+    return {
+        "mode": settings["mode"], "height": settings["height"], "width": settings["width"],
+        "layers": settings["layers"], "wood": settings["wood"], "colors": len(settings["colors"]),
+    }
+
+
 @app.route("/", methods=["GET"])
 def index():
     g.csp_nonce = secrets.token_urlsafe(16)  # only the page's own inline script may run
@@ -633,6 +780,7 @@ def index():
         dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
         max_upload=MAX_UPLOAD_BYTES,
+        report_timings=ACTIVITY_LOG_ON,
     ))
     return page.replace("<script>", f'<script nonce="{g.csp_nonce}">')
 
@@ -659,46 +807,60 @@ def api_upload():
     if file is None or file.filename == "":
         return jsonify(error="Choose an image file first."), 400
     data = file.read()
+    _note(name=_safe_stem(file.filename), bytes=len(data))
     with _heavy():
         try:
-            image = open_image(io.BytesIO(data), max_pixels=MAX_IMAGE_PIXELS).convert("RGB")
+            with _phase("decode"):
+                image = open_image(io.BytesIO(data), max_pixels=MAX_IMAGE_PIXELS).convert("RGB")
         except ImageTooLarge:
             return jsonify(error=f"That image has too many pixels (the limit is {MAX_IMAGE_PIXELS // 1_000_000} megapixels)."), 400
         except Exception:
             return jsonify(error="Couldn't read that as an image."), 400
 
         token = secrets.token_hex(6)
-        _archive_upload(data, file.filename, token)
+        _note(token=token, size=f"{image.width}x{image.height}")
+        if KEEP_UPLOADS > 0:
+            with _phase("archive"):
+                _archive_upload(data, file.filename, token)
         _store_session(token, {"image": image, "name": _safe_stem(file.filename), "touched": time.time()})
 
-        scale = min(1.0, 640 / max(image.width, image.height))
-        tw, th = max(1, round(image.width * scale)), max(1, round(image.height * scale))
-        thumb = image if (tw, th) == image.size else image.resize((tw, th), Image.Resampling.BILINEAR)
+        with _phase("thumb"):
+            scale = min(1.0, 640 / max(image.width, image.height))
+            tw, th = max(1, round(image.width * scale)), max(1, round(image.height * scale))
+            thumb = image if (tw, th) == image.size else image.resize((tw, th), Image.Resampling.BILINEAR)
+            thumbnail = _thumb_data_url(thumb)
+            suggested_wood = _nearest_wood(_background_rgb(thumb))
         return jsonify(
             token=token,
             width=image.width,
             height=image.height,
-            thumbnail=_thumb_data_url(thumb),
-            suggested_wood=_nearest_wood(_background_rgb(thumb)),
+            thumbnail=thumbnail,
+            suggested_wood=suggested_wood,
         )
 
 
 @app.route("/api/preview", methods=["GET"])
 def api_preview():
+    _note(token=_token_for_log(request.args.get("token")))
     session = _get_session(request.args.get("token", ""))
     if session is None:
         return jsonify(error="Upload an image first (session expired)."), 404
 
     settings = _parse_settings(request.args)
+    _note(**_settings_for_log(settings))
     with _heavy():
         try:
-            grid, palette_size, palette = _make_grid(session["image"], settings)
+            with _phase("grid"):
+                grid, palette_size, palette = _make_grid(session["image"], settings)
         except FileNotFoundError as exc:
             return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
-        _attach_real_banner_tiles(grid)
-        woods_used = _woods_used(grid, settings)
-        preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
-        preview_url = _png_data_url(preview_img)
+        with _phase("render"):
+            _attach_real_banner_tiles(grid)
+            woods_used = _woods_used(grid, settings)
+            preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
+        with _phase("encode"):
+            preview_url = _png_data_url(preview_img)
+    _note(blocks=f"{grid.block_cols}x{grid.block_rows}")
 
     return jsonify(
         preview=preview_url,
@@ -721,6 +883,7 @@ def api_generate():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = {}
+    _note(token=_token_for_log(data.get("token")))
     session = _get_session(data.get("token", ""))
     if session is None:
         return jsonify(error="Upload an image first (session expired)."), 404
@@ -731,6 +894,7 @@ def api_generate():
     if not isinstance(formats, list):
         formats = []
     formats = list(dict.fromkeys(f for f in formats if f in ("schem", "litematic", "nbt"))) or ["litematic"]
+    _note(**_settings_for_log(settings), formats=",".join(formats))
 
     _sweep_sessions()  # generated files are swept too
     with _heavy():
@@ -739,7 +903,8 @@ def api_generate():
 
 def _write_schematics(session, settings, wood, formats):
     try:
-        grid, palette_size, palette = _make_grid(session["image"], settings)
+        with _phase("grid"):
+            grid, palette_size, palette = _make_grid(session["image"], settings)
     except FileNotFoundError as exc:
         return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
 
@@ -747,28 +912,30 @@ def _write_schematics(session, settings, wood, formats):
     out_dir = WORK_DIR / out_token
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    _note(blocks=f"{grid.block_cols}x{grid.block_rows}", output=out_token)
     written = []
     warning = None
-    for fmt in formats:
-        if fmt == "schem":
-            path = out_dir / f"{session['name']}.schem"
-            write_schem(grid, wood, path)
-        elif fmt == "litematic":
-            path = out_dir / f"{session['name']}.litematic"
-            write_litematic(grid, wood, path, name=session["name"])
-        elif fmt == "nbt":
-            path = out_dir / f"{session['name']}.nbt"
-            write_structure(grid, wood, path)
-            if grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS:
-                warning = (
-                    f"{grid.block_cols}x{grid.block_rows} exceeds the vanilla structure "
-                    f"block's {STRUCTURE_BLOCK_MAX_AXIS}-per-axis limit -- the .nbt file "
-                    "was still written but a plain structure block won't load it. Use "
-                    ".schem or .litematic instead, or lower the height."
-                )
-        else:
-            continue
-        written.append({"format": fmt, "name": path.name, "url": url_for("download", token=out_token, filename=path.name)})
+    with _phase("write"):
+        for fmt in formats:
+            if fmt == "schem":
+                path = out_dir / f"{session['name']}.schem"
+                write_schem(grid, wood, path)
+            elif fmt == "litematic":
+                path = out_dir / f"{session['name']}.litematic"
+                write_litematic(grid, wood, path, name=session["name"])
+            elif fmt == "nbt":
+                path = out_dir / f"{session['name']}.nbt"
+                write_structure(grid, wood, path)
+                if grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS:
+                    warning = (
+                        f"{grid.block_cols}x{grid.block_rows} exceeds the vanilla structure "
+                        f"block's {STRUCTURE_BLOCK_MAX_AXIS}-per-axis limit -- the .nbt file "
+                        "was still written but a plain structure block won't load it. Use "
+                        ".schem or .litematic instead, or lower the height."
+                    )
+            else:
+                continue
+            written.append({"format": fmt, "name": path.name, "url": url_for("download", token=out_token, filename=path.name)})
 
     return jsonify(
         files=written,
@@ -779,9 +946,34 @@ def _write_schematics(session, settings, wood, formats):
     )
 
 
+@app.route("/api/metrics", methods=["POST"])
+def api_metrics():
+    """Timings the page measured on the visitor's side, logged one line per event as
+    event=client-<kind>. net_ms is request_ms less server_ms: the network and any
+    proxy in between."""
+    data = request.get_json(silent=True, force=True)
+    events = data.get("events") if isinstance(data, dict) else None
+    if not ACTIVITY_LOG_ON or not isinstance(events, list):
+        return "", 204
+    visitor = _visitor_id(g.client)
+    for event in events[:MAX_CLIENT_EVENTS]:
+        if not isinstance(event, dict) or event.get("event") not in CLIENT_EVENTS:
+            continue
+        fields = {"event": "client-" + event["event"], "visitor": visitor, "token": _token_for_log(event.get("token"))}
+        for key in CLIENT_FIELDS:
+            value = event.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                fields[key] = max(0, min(round(value), 10**10))
+        if "request_ms" in fields and "server_ms" in fields:
+            fields["net_ms"] = max(0, fields["request_ms"] - fields["server_ms"])
+        activity_log.info("%s", " ".join(f"{k}={_logfmt(v)}" for k, v in fields.items() if v is not None))
+    return "", 204
+
+
 @app.route("/download/<token>/<filename>")
 def download(token, filename):
     # Tokens are always 12 hex chars; anything else (e.g. "..") must never reach the filesystem.
+    _note(output=_token_for_log(token), file=filename[:100])
     out_dir = WORK_DIR / token
     if not TOKEN_RE.match(token) or not out_dir.is_dir():
         return jsonify(error="That download has expired. Generate the schematic again."), 404
@@ -795,8 +987,15 @@ def _env_int(parser, name: str, default: int) -> int:
         parser.error(f"${name}: not a whole number: {os.environ[name]!r}")
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value not in ("0", "false", "off", "no")
+
+
 def main(argv: list[str] | None = None) -> None:
-    global ARCHIVE_DIR, KEEP_UPLOADS, CLIENT_IP_HEADER, RATE_LIMITS_ON, SESSION_MEMORY_BYTES
+    global ARCHIVE_DIR, KEEP_UPLOADS, CLIENT_IP_HEADER, RATE_LIMITS_ON, SESSION_MEMORY_BYTES, ACTIVITY_LOG_ON, LOG_IPS
     parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI.")
     parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; to serve it publicly, put a reverse proxy or tunnel in front and set --client-ip-header.")
     parser.add_argument("--client-ip-header", default=None, metavar="HEADER", help=f"Header your proxy puts the visitor's IP address in, e.g. CF-Connecting-IP or X-Forwarded-For (default: ${CLIENT_IP_ENV_VAR}, else none: use the connection's address). Without it, everyone behind the proxy shares one set of rate limits. Only set it if the server can't be reached except through that proxy.")
@@ -806,6 +1005,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--archive-dir", default=None, metavar="DIR", help=f"Where uploaded images are saved (default: ${ARCHIVE_ENV_VAR}, else ~/.i2bs/uploads)")
     parser.add_argument("--keep-uploads", type=int, default=None, metavar="N", help=f"Save uploads to disk, keeping the N most recent (default: ${KEEP_ENV_VAR}, else 0: save none)")
+    parser.add_argument("--no-activity-log", action="store_true", help=f"Don't log visitor activity (uploads, previews, downloads...), or set ${ACTIVITY_LOG_ENV_VAR}=0")
+    parser.add_argument("--log-ips", action="store_true", help=f"Put visitors' IP addresses in the activity log (or set ${LOG_IPS_ENV_VAR}=1). By default it shows a short hash of each address instead, keyed by ${LOG_KEY_ENV_VAR} (else a new key each run)")
     parser.add_argument("--open", action="store_true", help="Open the UI in your browser on start")
     parser.add_argument("--debug", action="store_true", help="Flask debug mode (auto-reload; never enable on an exposed host)")
     args = parser.parse_args(argv)
@@ -825,7 +1026,15 @@ def main(argv: list[str] | None = None) -> None:
     busy.configure(_env_int(parser, BUSY_SLOTS_ENV_VAR, busy.slots), busy.per_client, busy.wait)
     SESSION_MEMORY_BYTES = max(64, _env_int(parser, SESSION_MEMORY_ENV_VAR, SESSION_MEMORY_BYTES >> 20)) << 20
 
+    ACTIVITY_LOG_ON = not args.no_activity_log and _env_flag(ACTIVITY_LOG_ENV_VAR, True)
+    LOG_IPS = args.log_ips or _env_flag(LOG_IPS_ENV_VAR, False)
+
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    # Activity lines carry their own timestamp (the startup messages don't need one).
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"))
+    activity_log.addHandler(handler)
+    activity_log.propagate = False
     status = _jar_status()
     url = f"http://{args.host}:{args.port}"
     log.info("i2bs running at %s", url)
@@ -839,6 +1048,8 @@ def main(argv: list[str] | None = None) -> None:
         "Rate limits %s; visitor address from %s; %d busy slot(s); %d MB for uploaded images",
         "on" if RATE_LIMITS_ON else "OFF", CLIENT_IP_HEADER or "the connection", busy.slots, SESSION_MEMORY_BYTES >> 20,
     )
+    if ACTIVITY_LOG_ON:
+        log.info("Activity log on; visitors shown by %s", "IP address" if LOG_IPS else "a hash of their address")
     if args.open:
         import threading, webbrowser
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()
