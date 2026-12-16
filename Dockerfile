@@ -1,11 +1,18 @@
+FROM python:3.13-slim AS builder
+
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml setup.py README.md LICENSE ./
+COPY i2bs ./i2bs
+RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+
 FROM python:3.13-slim
 
 WORKDIR /app
-
-# Install the package (and its pinned-by-range dependencies) from the checkout.
-COPY pyproject.toml README.md LICENSE ./
-COPY i2bs ./i2bs
-RUN pip install --no-cache-dir .
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
 
 RUN useradd --system --no-create-home --uid 10001 i2bs \
     && mkdir -p /data/uploads && chown i2bs /data/uploads

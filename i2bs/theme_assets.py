@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import math
 import random
+import threading
 import zipfile
 
 import numpy as np
@@ -30,6 +31,7 @@ CLOUD_BODY, CLOUD_UNDER, CLOUD_ALPHA = (70, 82, 120), (44, 52, 84), 150
 ALLOWED = frozenset({"clouds", "moon", "logo", "icon"})
 
 _cache: dict[str, bytes | None] = {}
+_cache_lock = threading.Lock()
 
 
 def _env_texture(path: str) -> Image.Image | None:
@@ -214,23 +216,24 @@ def get(name: str) -> bytes | None:
     (or the logo without a jar)."""
     if name not in ALLOWED:
         return None
-    if name not in _cache:
-        if name == "clouds":
-            img = _clouds()
-        elif name == "moon":
-            img = _moon()
-        else:
-            img = _sized(_logo(), LOGO_PX if name == "logo" else 64, square=name == "icon")
-        if img is None:
-            _cache[name] = None
-        else:
-            buf = io.BytesIO()
-            if name == "logo":  # lossless WebP: the same pixels in about half the bytes
-                img.save(buf, format="WEBP", lossless=True, quality=100, method=6)
+    with _cache_lock:
+        if name not in _cache:
+            if name == "clouds":
+                img = _clouds()
+            elif name == "moon":
+                img = _moon()
             else:
-                img.save(buf, format="PNG", optimize=True)
-            _cache[name] = buf.getvalue()
-    return _cache[name]
+                img = _sized(_logo(), LOGO_PX if name == "logo" else 64, square=name == "icon")
+            if img is None:
+                _cache[name] = None
+            else:
+                buf = io.BytesIO()
+                if name == "logo":  # lossless WebP: the same pixels in about half the bytes
+                    img.save(buf, format="WEBP", lossless=True, quality=100, method=6)
+                else:
+                    img.save(buf, format="PNG", optimize=True)
+                _cache[name] = buf.getvalue()
+        return _cache[name]
 
 
 def has_logo() -> bool:

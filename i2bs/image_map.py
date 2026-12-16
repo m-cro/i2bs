@@ -26,6 +26,11 @@ from .palette import (
     render_entry_tile,
 )
 
+try:
+    from . import _native
+except ImportError:  # pragma: no cover - pure-Python fallback if extension not built
+    _native = None
+
 SLOTS_PER_BLOCK_WIDTH = 3
 
 
@@ -179,10 +184,14 @@ def _nearest_k(pixels: np.ndarray, palette_matrix: np.ndarray, k: int, chunk: in
     k = min(k, len(palette_matrix))
     out = np.empty((len(pixels), k), dtype=np.int64)
     pal_sq = np.sum(palette_matrix ** 2, axis=1)
+    pal_T = palette_matrix.T
     for start in range(0, len(pixels), chunk):
         block = pixels[start:start + chunk]
-        d = pal_sq[None, :] - 2.0 * (block @ palette_matrix.T)
-        out[start:start + chunk] = np.argpartition(d, k - 1, axis=1)[:, :k]
+        d = pal_sq[None, :] - 2.0 * (block @ pal_T)
+        if _native is not None:
+            _native.top_k_min_f64(np.ascontiguousarray(d, dtype=np.float64), len(block), len(palette_matrix), k, out[start:start + chunk])
+        else:
+            out[start:start + chunk] = np.argpartition(d, k - 1, axis=1)[:, :k]
     return out
 
 
@@ -204,7 +213,51 @@ def _dither_indices(
     error is passed on, and the result is (indices, per-slot (start, layers)
     picks); without it, just the indices.
     """
-    work = pixels.reshape(height, width, 3).astype(np.float64).copy()
+    work = np.ascontiguousarray(pixels.reshape(height, width, 3), dtype=np.float64).copy()
+    if layering is None and _native is not None:
+        out = np.empty((height, width), dtype=np.int64)
+        pal = np.ascontiguousarray(palette_matrix, dtype=np.float64)
+        pal_sq = np.ascontiguousarray(np.sum(pal ** 2, axis=1), dtype=np.float64)
+        _native.dither_flat(work, width, height, pal, pal_sq, len(pal), float(strength), out)
+        return out
+    if layering is not None and _native is not None and layering._pal_base_c is not None and layering._alphas_c.shape[1] == 800:
+        S = width * height
+        max_rounds = max(0, layering.max_layers - 1)
+        out = np.empty((height, width), dtype=np.int64)
+        out_k = np.empty((S, max(1, max_rounds)), dtype=np.int32)
+        out_c = np.empty((S, max(1, max_rounds)), dtype=np.int32)
+        out_len = np.empty(S, dtype=np.int32)
+        out_tiles = np.empty((S, TILE_H, TILE_W, 3), dtype=np.uint8)
+        out_rgb = np.empty((S, 3), dtype=np.uint8)
+        pal = np.ascontiguousarray(palette_matrix, dtype=np.float64)
+        _native.dither_layered(
+            work, width, height, pal, len(pal),
+            layering._pal_base_c, layering._pal_pat_k, layering._pal_pat_c,
+            layering._alphas_c, layering._coverage_c, layering._dye_c, layering._allowed_u8,
+            800, len(layering.names), layering.max_layers, float(strength), _AVG_LAYER_MIN_GAIN,
+            out, out_k, out_c, out_len, out_tiles, out_rgb,
+        )
+        picks = []
+        flat_out = out.reshape(-1)
+        for s in range(S):
+            start_idx = int(flat_out[s])
+            n_add = int(out_len[s])
+            layers_added = [(int(out_k[s, r]), int(out_c[s, r])) for r in range(n_add)]
+            picks.append((start_idx, layers_added))
+            if n_add > 0:
+                base = layering.palette[start_idx]
+                layers = base.layers + [(layering.names[k], layering.dyes[c]) for k, c in layers_added]
+                key = (base.base_color, tuple(layers))
+                if key not in layering._made:
+                    e = PaletteEntry(
+                        rgb=(int(out_rgb[s, 0]), int(out_rgb[s, 1]), int(out_rgb[s, 2])),
+                        base_color=base.base_color,
+                        pattern=layers[0][0],
+                        pattern_color=layers[0][1],
+                        more_layers=tuple(layers[1:]),
+                    )
+                    layering._made[key] = (e, out_tiles[s])
+        return out, picks
     out = np.empty((height, width), dtype=np.int64)
     picks = [None] * (width * height)
     for y in range(height):
@@ -353,7 +406,7 @@ def image_to_slot_grid(
         origin = (x0, y0)
     block_cols, block_rows = compute_block_grid_size(image, blocks_tall, blocks_wide)
     slot_cols = block_cols * SLOTS_PER_BLOCK_WIDTH
-    rgb_image = image.convert("RGB")
+    rgb_image = image if image.mode == "RGB" else image.convert("RGB")
     box = (origin[0], origin[1], origin[0] + rgb_image.size[0], origin[1] + rgb_image.size[1])
     crop_slack = (0.0, 0.0)
     if auto_crop or auto_align:
@@ -387,15 +440,37 @@ def image_to_slot_grid(
     pixels = _resize_blended(rgb_image, (slot_cols, block_rows), edge_amount).reshape(-1, 3)
 
     palette_matrix = palette_rgb_matrix(palette)
-    if color_map == "scale":
-        pixels, flat_idx = _scale_to_palette(pixels, palette_matrix)
-    else:
-        flat_idx = _nearest_indices(pixels, palette_matrix)
-
     dither_strength = max(0.0, min(1.0, dither_strength))
     layering = None
     if max_layers > 1 and pattern_alpha and any(e.layers for e in palette):
         layering = _AverageLayers(palette, pattern_alpha, max_layers, allowed)
+
+    if color_map == "scale":
+        pixels, flat_idx = _scale_to_palette(pixels, palette_matrix)
+        starts = None
+    elif layering is not None and dither_strength == 0 and _native is not None:
+        m = min(_LAYER_STARTS, len(palette_matrix))
+        flat_idx = np.empty(len(pixels), dtype=np.int64)
+        starts = np.empty((len(pixels), m), dtype=np.int64)
+        _native.nearest_and_topk_rgb(
+            np.ascontiguousarray(pixels, dtype=np.float64),
+            np.ascontiguousarray(palette_matrix, dtype=np.float64),
+            len(pixels), len(palette_matrix), m,
+            flat_idx, starts,
+        )
+    elif _native is not None and color_map != "scale":
+        flat_idx = np.empty(len(pixels), dtype=np.int64)
+        _native.nearest_and_topk_rgb(
+            np.ascontiguousarray(pixels, dtype=np.float64),
+            np.ascontiguousarray(palette_matrix, dtype=np.float64),
+            len(pixels), len(palette_matrix), 1,
+            flat_idx, None,
+        )
+        starts = None
+    else:
+        flat_idx = _nearest_indices(pixels, palette_matrix)
+        starts = None
+
     if dither_strength > 0:
         result = _dither_indices(pixels, slot_cols, block_rows, palette_matrix, strength=dither_strength,
                                  layering=layering)
@@ -404,7 +479,8 @@ def image_to_slot_grid(
         idx_grid = flat_idx.reshape(block_rows, slot_cols)
         picks = None
         if layering is not None:
-            starts = _nearest_k(pixels, palette_matrix, _LAYER_STARTS)
+            if starts is None:
+                starts = _nearest_k(pixels, palette_matrix, _LAYER_STARTS)
             picks = layering.refine(pixels, starts)
 
     if picks is None:
@@ -435,7 +511,12 @@ def wall_error(tiles: np.ndarray, rgb_image: Image.Image) -> float:
     the shape bank draws them) with the area-averaged image at the same resolution. The same
     measure for every mode and setting, so their numbers can be compared."""
     rows, cols = tiles.shape[:2]
-    target = np.asarray(rgb_image.resize((cols * TILE_W, rows * TILE_H), _COLOR_FILTER), dtype=np.float64)
+    target_img = rgb_image.resize((cols * TILE_W, rows * TILE_H), _COLOR_FILTER)
+    if _native is not None:
+        target_u8 = np.ascontiguousarray(target_img, dtype=np.uint8)
+        tiles_u8 = np.ascontiguousarray(tiles, dtype=np.uint8)
+        return _native.wall_error_u8(target_u8, tiles_u8, rows, cols, TILE_H, TILE_W)
+    target = np.asarray(target_img, dtype=np.float64)
     wall = tiles.transpose(0, 2, 1, 3, 4).reshape(target.shape).astype(np.float64)
     return float(np.sqrt(((target - wall) ** 2).sum(axis=2).mean()))
 
@@ -469,6 +550,32 @@ def _stack_layers(
     dyes a layer may use (None: all). Returns (new banners,
     added (pattern index, dye index) layers per slot)."""
     dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
+    if _native is not None:
+        N, px, _ = target.shape
+        K = alphas.shape[0]
+        max_rounds = int(budget.max(initial=0)) if N else 0
+        current_c = np.ascontiguousarray(current, dtype=np.float64).copy()
+        if max_rounds <= 0 or N == 0:
+            return current_c, [[] for _ in range(N)]
+        target_c = np.ascontiguousarray(target, dtype=np.float64)
+        alphas_c = np.ascontiguousarray(alphas, dtype=np.float64)
+        dye_c = np.ascontiguousarray(dye, dtype=np.float64)
+        dye_sq = np.ascontiguousarray((dye_c ** 2).sum(axis=1), dtype=np.float64)
+        a_sum2 = np.ascontiguousarray((alphas_c ** 2).sum(axis=1), dtype=np.float64)
+        budget_c = np.ascontiguousarray(budget, dtype=np.int64)
+        used_c = np.ascontiguousarray(used, dtype=np.uint8)
+        allowed_c = np.ones(16, dtype=np.uint8) if allowed is None else np.ascontiguousarray(allowed, dtype=np.uint8)
+        out_k = np.empty((N, max_rounds), dtype=np.int32)
+        out_c = np.empty((N, max_rounds), dtype=np.int32)
+        out_len = np.empty(N, dtype=np.int32)
+        _native.stack_layers(
+            target_c, current_c, alphas_c, dye_c, dye_sq, a_sum2,
+            budget_c, used_c, allowed_c,
+            N, px, K, max_rounds, _LAYER_MIN_RATIO, _LAYER_MIN_GAIN,
+            out_k, out_c, out_len,
+        )
+        added = [[(int(out_k[i, r]), int(out_c[i, r])) for r in range(out_len[i])] for i in range(N)]
+        return current_c, added
     dye_sq = (dye ** 2).sum(axis=1)
     a_sum2 = (alphas ** 2).sum(axis=1)
     alphas2 = alphas ** 2
@@ -540,6 +647,19 @@ class _AverageLayers:
         self.dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
         self._tiles: dict[int, np.ndarray] = {}
         self._made: dict[tuple, tuple[PaletteEntry, np.ndarray]] = {}
+        self._palette_rgb = np.array([e.rgb for e in palette], dtype=np.float64)
+        self._entry_budget = np.array([max(0, self.max_layers - len(e.layers)) for e in palette], dtype=np.int64)
+        self._alphas_c = np.ascontiguousarray(self.alphas, dtype=np.float64)
+        self._coverage_c = np.ascontiguousarray(self.coverage, dtype=np.float64)
+        self._dye_c = np.ascontiguousarray(self.dye, dtype=np.float64)
+        self._allowed_u8 = np.ascontiguousarray(self.allowed, dtype=np.uint8)
+        dye_idx = {n: i for i, n in enumerate(self.dyes)}
+        if all(len(e.layers) <= 1 for e in palette):
+            self._pal_base_c = np.array([dye_idx[e.base_color] for e in palette], dtype=np.int32)
+            self._pal_pat_k = np.array([self.index[e.pattern] if e.pattern is not None else -1 for e in palette], dtype=np.int32)
+            self._pal_pat_c = np.array([dye_idx[e.pattern_color] if e.pattern_color is not None else 0 for e in palette], dtype=np.int32)
+        else:
+            self._pal_base_c = self._pal_pat_k = self._pal_pat_c = None
 
     def _tile(self, i: int) -> np.ndarray:
         if i not in self._tiles:
@@ -556,12 +676,59 @@ class _AverageLayers:
         S, M = starts.shape
         # Banners already within the minimum gain of their target can't take a layer worth
         # adding: settle those right away (closest start, no layers) and only stack on the rest.
-        start_rgb = np.array([[self.palette[i].rgb for i in row] for row in starts], dtype=np.float64)  # (S, M, 3)
+        start_rgb = self._palette_rgb[starts]  # (S, M, 3)
         start_d = np.sqrt(((start_rgb - targets[:, None, :]) ** 2).sum(axis=2))
         closest = start_d.argmin(axis=1)
         result = [(int(starts[s, closest[s]]), []) for s in range(S)]
         todo = np.flatnonzero(start_d[np.arange(S), closest] >= _AVG_LAYER_MIN_GAIN)
         if not len(todo):
+            return result
+        if _native is not None:
+            targets_todo = np.ascontiguousarray(targets[todo], dtype=np.float64)
+            starts_todo = starts[todo]
+            uniq, inv = np.unique(starts_todo, return_inverse=True)
+            base_tiles = np.ascontiguousarray(np.stack([self._tile(int(i)) for i in uniq]), dtype=np.float64)
+            start_budget = np.ascontiguousarray(self._entry_budget[uniq], dtype=np.int64)
+            max_rounds = int(start_budget.max(initial=0))
+            if max_rounds > 0:
+                start_used = np.zeros((len(uniq), len(self.names)), dtype=np.uint8)
+                for u_idx, pal_idx in enumerate(uniq):
+                    for pat, _ in self.palette[int(pal_idx)].layers:
+                        start_used[u_idx, self.index[pat]] = 1
+                starts_u = np.ascontiguousarray(inv.reshape(len(todo), M), dtype=np.int64)
+                out_m = np.empty(len(todo), dtype=np.int64)
+                out_k = np.empty((len(todo), max_rounds), dtype=np.int32)
+                out_c = np.empty((len(todo), max_rounds), dtype=np.int32)
+                out_len = np.empty(len(todo), dtype=np.int32)
+                can_tile = (self._alphas_c.shape[1] == 800)
+                out_tiles = np.empty((len(todo), TILE_H, TILE_W, 3), dtype=np.uint8) if can_tile else None
+                out_rgb = np.empty((len(todo), 3), dtype=np.uint8) if can_tile else None
+                _native.average_layers_refine(
+                    targets_todo, starts_u, base_tiles, start_budget, start_used,
+                    self._alphas_c, self._coverage_c, self._dye_c, self._allowed_u8,
+                    len(todo), M, self._alphas_c.shape[1], len(self.names), max_rounds, _AVG_LAYER_MIN_GAIN,
+                    out_m, out_k, out_c, out_len,
+                    out_tiles, out_rgb,
+                )
+                for i, s in enumerate(todo):
+                    m_pick = int(out_m[i])
+                    n_add = int(out_len[i])
+                    start_idx = int(starts_todo[i, m_pick])
+                    layers_added = [(int(out_k[i, r]), int(out_c[i, r])) for r in range(n_add)]
+                    result[s] = (start_idx, layers_added)
+                    if can_tile and n_add > 0:
+                        base = self.palette[start_idx]
+                        layers = base.layers + [(self.names[k], self.dyes[c]) for k, c in layers_added]
+                        key = (base.base_color, tuple(layers))
+                        if key not in self._made:
+                            e = PaletteEntry(
+                                rgb=(int(out_rgb[i, 0]), int(out_rgb[i, 1]), int(out_rgb[i, 2])),
+                                base_color=base.base_color,
+                                pattern=layers[0][0],
+                                pattern_color=layers[0][1],
+                                more_layers=tuple(layers[1:]),
+                            )
+                            self._made[key] = (e, out_tiles[i])
             return result
         targets, starts = targets[todo], starts[todo]
         S = len(todo)
@@ -668,21 +835,29 @@ def _shape_grid(
     # distance matrix small even for big builds.
     idx_grid = np.empty((block_rows, slot_cols), dtype=np.int64)
     arange = np.arange(slot_cols)
+    cand_T = np.ascontiguousarray(cand.T)
+    m_starts = min(_LAYER_STARTS, len(cand)) if extra else 1
+    row_topk = np.empty((slot_cols, m_starts), dtype=np.int64) if extra else None
+    row_best_val = np.empty(slot_cols, dtype=np.float64) if extra else None
     for r in range(block_rows):
         band = big[r * PATCH_H:(r + 1) * PATCH_H]
         src = band.reshape(PATCH_H, slot_cols, PATCH_W, 3).transpose(1, 0, 2, 3).reshape(slot_cols, -1)
-        d = np.einsum("nd,nd->n", src, src)[:, None] + cand_sq[None, :] - 2.0 * (src @ cand.T)
-        best = d.argmin(axis=1)
+        d = np.einsum("nd,nd->n", src, src)[:, None] + cand_sq[None, :] - 2.0 * (src @ cand_T)
+        if extra and _native is not None:
+            best = np.empty(slot_cols, dtype=np.int64)
+            _native.top_k_min_f32(np.ascontiguousarray(d, dtype=np.float32), slot_cols, len(cand), m_starts, row_topk, best, row_best_val)
+        else:
+            best = d.argmin(axis=1)
         idx_grid[r] = best
         row_entries = [bank.entries[i] for i in best]
         row_tiles = tiles[best].copy()
         if extra:
             # banners already this close can't gain a layer worth its dye (see _stack_layers)
-            todo = d[arange, best] > _LAYER_MIN_GAIN * PATCH_H * PATCH_W
+            todo = (row_best_val if _native is not None else d[arange, best]) > _LAYER_MIN_GAIN * PATCH_H * PATCH_W
             slots = np.flatnonzero(todo)
             if len(slots):
-                m = min(_LAYER_STARTS, len(cand))
-                starts = np.argpartition(d[slots], m - 1, axis=1)[:, :m]        # (n, m) candidate indices
+                starts = row_topk[slots] if _native is not None else np.argpartition(d[slots], m_starts - 1, axis=1)[:, :m_starts]        # (n, m) candidate indices
+                m = m_starts
                 target = np.repeat(src[slots].reshape(len(slots), -1, 3), m, axis=0)
                 budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
                 used = start_used[starts.reshape(-1)].copy()
@@ -723,13 +898,14 @@ def attach_banner_tiles(grid: SlotGrid, textures: BannerTextures) -> None:
     if grid.shape_tiles is not None:
         return
     cache: dict[PaletteEntry, np.ndarray] = {}
-    rows = []
-    for row in grid.entries:
-        for e in row:
-            if e not in cache:
-                cache[e] = render_entry_tile(textures, e)
-        rows.append([cache[e] for e in row])
-    grid.shape_tiles = np.array(rows, dtype=np.uint8)
+    out = np.empty((grid.block_rows, grid.block_cols * SLOTS_PER_BLOCK_WIDTH, TILE_H, TILE_W, 3), dtype=np.uint8)
+    for r, row in enumerate(grid.entries):
+        for c, e in enumerate(row):
+            tile = cache.get(e)
+            if tile is None:
+                tile = cache[e] = render_entry_tile(textures, e)
+            out[r, c] = tile
+    grid.shape_tiles = out
 
 
 # Preview geometry, in pixels at 3 px per model unit (a block face is 16 units,

@@ -28,6 +28,7 @@ import base64
 import gzip
 import io
 import logging
+import math
 import os
 import re
 import secrets
@@ -35,7 +36,6 @@ import shutil
 import tempfile
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -53,7 +53,7 @@ from .colors import DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dy
 from .convert import convert_upload
 from .image_io import ImageTooLarge, open_image
 from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
-from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
+from .image_map import attach_banner_tiles, compute_block_grid_size, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
 from .palette import (
     MAX_LAYERS, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas,
@@ -64,7 +64,7 @@ from . import theme_assets
 from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
 
 WORK_DIR = Path(tempfile.gettempdir()) / "i2bs_web"
-WORK_DIR.mkdir(exist_ok=True)
+WORK_DIR.mkdir(mode=0o700, exist_ok=True)
 
 # Optionally, uploads that decode are also saved here. Kept apart from WORK_DIR,
 # whose children get swept after SESSION_TTL_SECONDS.
@@ -193,6 +193,7 @@ def _security_headers(response: Response) -> Response:
     h["Referrer-Policy"] = "no-referrer"
     h["Cross-Origin-Opener-Policy"] = "same-origin"
     h["Cross-Origin-Resource-Policy"] = "same-origin"
+    h["X-Permitted-Cross-Domain-Policies"] = "none"
     h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     if request.path.startswith(("/api/", "/download/")) or nonce:
         h["Cache-Control"] = "no-store"
@@ -201,18 +202,23 @@ def _security_headers(response: Response) -> Response:
 _INLINE_STYLE = re.compile(r"(<style>)(.*?)(</style>)", re.S)
 _INLINE_SCRIPT = re.compile(r"(<script>)(.*?)(</script>)", re.S)
 _minified: dict[str, str] = {}
+_cache_lock = threading.Lock()
 
 
 def _minify_page(html: str) -> str:
     """Minify the page's inline CSS and JavaScript (cached: the page rarely changes between requests)."""
     key = html
-    if key not in _minified:
-        out = _INLINE_STYLE.sub(lambda m: m[1] + rcssmin.cssmin(m[2]) + m[3], html)
-        out = _INLINE_SCRIPT.sub(lambda m: m[1] + rjsmin.jsmin(m[2]) + m[3], out)
+    with _cache_lock:
+        cached = _minified.get(key)
+    if cached is not None:
+        return cached
+    out = _INLINE_STYLE.sub(lambda m: m[1] + rcssmin.cssmin(m[2]) + m[3], html)
+    out = _INLINE_SCRIPT.sub(lambda m: m[1] + rjsmin.jsmin(m[2]) + m[3], out)
+    with _cache_lock:
         if len(_minified) >= 8:
             _minified.clear()
         _minified[key] = out
-    return _minified[key]
+    return out
 
 
 _COMPRESSIBLE = {"text/html", "text/css", "text/javascript", "application/javascript", "image/svg+xml"}
@@ -293,9 +299,10 @@ _textures_cache = None
 def get_textures():
     """Banner textures from the local client jar, loaded once per process."""
     global _textures_cache
-    if _textures_cache is None:
-        _textures_cache = BannerTextures(find_client_jar(None))
-    return _textures_cache
+    with _cache_lock:
+        if _textures_cache is None:
+            _textures_cache = BannerTextures(find_client_jar(None))
+        return _textures_cache
 
 
 _pattern_alpha_cache = None
@@ -304,9 +311,10 @@ _pattern_alpha_cache = None
 def _pattern_alpha():
     """Pattern shapes from the client jar (for closest-average banners: their layers and their error)."""
     global _pattern_alpha_cache
-    if _pattern_alpha_cache is None:
-        _pattern_alpha_cache = pattern_alphas(get_textures())
-    return _pattern_alpha_cache
+    with _cache_lock:
+        if _pattern_alpha_cache is None:
+            _pattern_alpha_cache = pattern_alphas(get_textures())
+        return _pattern_alpha_cache
 
 
 def _attach_real_banner_tiles(grid) -> None:
@@ -342,14 +350,15 @@ def get_detailed_palette():
     """Every closest-average banner, not yet deduplicated (so it can be limited to some
     dyes first). Built once per server process -- the client jar's textures don't change."""
     global _detailed_palette_cache, _detailed_palette_error
-    if _detailed_palette_cache is None and _detailed_palette_error is None:
-        try:
-            jar = find_client_jar(None)
-            textures = BannerTextures(jar)
-            _detailed_palette_cache = build_detailed_palette(textures)
-        except FileNotFoundError as exc:
-            _detailed_palette_error = str(exc)
-    return _detailed_palette_cache
+    with _cache_lock:
+        if _detailed_palette_cache is None and _detailed_palette_error is None:
+            try:
+                jar = find_client_jar(None)
+                textures = BannerTextures(jar)
+                _detailed_palette_cache = build_detailed_palette(textures)
+            except FileNotFoundError as exc:
+                _detailed_palette_error = str(exc)
+        return _detailed_palette_cache
 
 
 _color_palettes: dict[tuple[str, ...], list] = {}
@@ -360,11 +369,12 @@ def _color_palette(colors: tuple[str, ...]) -> list:
     raw = get_detailed_palette()
     if raw is None:
         raise FileNotFoundError(_detailed_palette_error)
-    if colors not in _color_palettes:
-        if len(_color_palettes) >= 8:
-            _color_palettes.clear()
-        _color_palettes[colors] = dedupe_by_color(restrict_palette(raw, colors))
-    return _color_palettes[colors]
+    with _cache_lock:
+        if colors not in _color_palettes:
+            if len(_color_palettes) >= 8:
+                _color_palettes.clear()
+            _color_palettes[colors] = dedupe_by_color(restrict_palette(raw, colors))
+        return _color_palettes[colors]
 
 
 def build_palette(mode: str, colors: tuple[str, ...]):
@@ -381,18 +391,32 @@ _shape_bank_error: str | None = None
 def get_shape_bank():
     """Built once per server process (needs the local client jar's textures)."""
     global _shape_bank_cache, _shape_bank_error
-    if _shape_bank_cache is None and _shape_bank_error is None:
-        try:
-            _shape_bank_cache = build_shape_bank(BannerTextures(find_client_jar(None)))
-        except FileNotFoundError as exc:
-            _shape_bank_error = str(exc)
-    if _shape_bank_cache is None:
-        raise FileNotFoundError(_shape_bank_error)
-    return _shape_bank_cache
+    with _cache_lock:
+        if _shape_bank_cache is None and _shape_bank_error is None:
+            try:
+                _shape_bank_cache = build_shape_bank(BannerTextures(find_client_jar(None)))
+            except FileNotFoundError as exc:
+                _shape_bank_error = str(exc)
+        if _shape_bank_cache is None:
+            raise FileNotFoundError(_shape_bank_error)
+        return _shape_bank_cache
 
 
 def _make_grid(image, settings):
     """Returns (grid, candidate_count, flat_palette_or_None)."""
+    if settings["width"] is None:
+        if settings["crop_rect"] is not None:
+            l, t, r, b = settings["crop_rect"]
+            cw = max(1, round((r - l) * image.width))
+            ch = max(1, round((b - t) * image.height))
+            est_cols = max(1, round((cw / ch) * settings["height"]))
+        else:
+            est_cols, _ = compute_block_grid_size(image, settings["height"], None)
+        if est_cols > MAX_WIDTH_BLOCKS:
+            raise SettingsError(
+                f"That build would be {est_cols} blocks wide (the limit is {MAX_WIDTH_BLOCKS}). "
+                "Lower the height or unlock the aspect ratio."
+            )
     color_map = settings["color_map"] if settings["mode"] == "plain" else "nearest"
     common = dict(
         dyes=settings["colors"],
@@ -484,16 +508,21 @@ MODES = ("shape", "color", "plain")
 _MODE_ALIASES = {"detailed": "color", "custom": "plain", "all": "plain"}
 
 
+def _finite_float(value, default: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
 def _parse_settings(args) -> dict:
     mode = args.get("mode", "shape")
     all_colors = mode == "all"  # the old All Dyes mode: plain banners in every color
     mode = _MODE_ALIASES.get(mode, mode)
     if mode not in MODES:
         mode = "shape"
-    try:
-        edge_priority = float(args.get("edge_priority", 0))
-    except (TypeError, ValueError):
-        edge_priority = 0.0
+    edge_priority = _finite_float(args.get("edge_priority", 0), 0.0)
     edge_amount = max(0.0, min(1.0, edge_priority / 100))
     try:
         height = int(args.get("height", 32))
@@ -510,10 +539,7 @@ def _parse_settings(args) -> dict:
             width = 32
         width = max(1, min(width, MAX_WIDTH_BLOCKS))
 
-    try:
-        fidelity = float(args.get("fidelity", 0))
-    except (TypeError, ValueError):
-        fidelity = 0.0
+    fidelity = _finite_float(args.get("fidelity", 0), 0.0)
     dither_strength = max(0.0, min(1.0, fidelity / 100))
 
     wood = args.get("wood", "oak")
@@ -533,17 +559,16 @@ def _parse_settings(args) -> dict:
     crop_rect = None
     try:
         vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
-        l, t, r, b = (max(0.0, min(1.0, v)) for v in vals)
-        if r - l >= 0.01 and b - t >= 0.01:
-            crop_rect = (l, t, r, b)
+        if all(math.isfinite(v) for v in vals):
+            l, t, r, b = (max(0.0, min(1.0, v)) for v in vals)
+            if r - l >= 0.01 and b - t >= 0.01:
+                crop_rect = (l, t, r, b)
     except (KeyError, TypeError, ValueError):
         pass
     crop_offset = []
     for key in ("crop_x", "crop_y"):
-        try:
-            crop_offset.append(max(0.0, min(1.0, float(args.get(key, 0.5)))))
-        except (TypeError, ValueError):
-            crop_offset.append(0.5)
+        v = _finite_float(args.get(key, 0.5), 0.5)
+        crop_offset.append(max(0.0, min(1.0, v)))
 
     color_map = "scale" if args.get("color_map") == "scale" else "nearest"
     colors = tuple(DYE_COLORS) if all_colors else parse_dye_names(args.get("colors", ",".join(DYE_COLORS)), strict=False)
@@ -579,7 +604,7 @@ def _nearest_wood(avg_rgb) -> str:
 
 def _png_data_url(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.save(buf, format="PNG", compress_level=1)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -636,12 +661,13 @@ def api_upload():
         except Exception:
             return jsonify(error="Couldn't read that as an image."), 400
 
-        token = uuid.uuid4().hex[:12]
+        token = secrets.token_hex(6)
         _archive_upload(data, file.filename, token)
         _store_session(token, {"image": image, "name": _safe_stem(file.filename), "touched": time.time()})
 
-        thumb = image.copy()
-        thumb.thumbnail((640, 640))
+        scale = min(1.0, 640 / max(image.width, image.height))
+        tw, th = max(1, round(image.width * scale)), max(1, round(image.height * scale))
+        thumb = image if (tw, th) == image.size else image.resize((tw, th), Image.Resampling.BILINEAR)
         return jsonify(
             token=token,
             width=image.width,
@@ -711,7 +737,7 @@ def _write_schematics(session, settings, wood, formats):
     except FileNotFoundError as exc:
         return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
 
-    out_token = uuid.uuid4().hex[:12]
+    out_token = secrets.token_hex(6)
     out_dir = WORK_DIR / out_token
     out_dir.mkdir(parents=True, exist_ok=True)
 

@@ -17,6 +17,7 @@ restrict_bank); stacked layers keep to the same set.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 
 import numpy as np
 from PIL import Image
@@ -141,6 +142,7 @@ class ShapeBank:
 
 
 _restricted_banks: dict[tuple[int, frozenset], ShapeBank] = {}
+_restricted_banks_lock = threading.Lock()
 
 
 def restrict_bank(bank: ShapeBank, dyes) -> ShapeBank:
@@ -149,15 +151,16 @@ def restrict_bank(bank: ShapeBank, dyes) -> ShapeBank:
     if allowed >= set(DYE_COLORS):
         return bank
     key = (id(bank), allowed)
-    if key not in _restricted_banks:
-        keep = np.array([entry_dyes(e) <= allowed for e in bank.entries])
-        if len(_restricted_banks) >= 8:
-            _restricted_banks.clear()
-        _restricted_banks[key] = ShapeBank(
-            entries=[e for e, k in zip(bank.entries, keep) if k], patches=bank.patches[keep],
-            tiles=bank.tiles[keep], pattern_alpha=bank.pattern_alpha,
-        )
-    return _restricted_banks[key]
+    with _restricted_banks_lock:
+        if key not in _restricted_banks:
+            keep = np.array([entry_dyes(e) <= allowed for e in bank.entries])
+            if len(_restricted_banks) >= 8:
+                _restricted_banks.clear()
+            _restricted_banks[key] = ShapeBank(
+                entries=[e for e, k in zip(bank.entries, keep) if k], patches=bank.patches[keep],
+                tiles=bank.tiles[keep], pattern_alpha=bank.pattern_alpha,
+            )
+        return _restricted_banks[key]
 
 
 def _reduce_face(face: np.ndarray) -> np.ndarray:
