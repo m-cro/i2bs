@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-16)
 
 - The web server logs visitor activity: one timestamped line for each page view, upload, preview, generate and download, and for each refused request. Each line gives the visitor, status, time taken and details: the upload's name, size and token, and the mode, size and formats picked. Visitors appear as a short hash of their address. Set `--log-ips` (`I2BS_LOG_IPS=1`) to log the addresses themselves, and `I2BS_LOG_KEY` to keep the hashes the same across restarts. `--no-activity-log` (`I2BS_ACTIVITY_LOG=0`) turns it off.
 - The activity log times each step on both sides. The server's lines break its time into steps: waiting for a free slot, decoding, building the grid, rendering, encoding and writing files. Responses also send them in a `Server-Timing` header. The page reports its own side as `event=client-…` lines: page load (first byte, DOM ready, loaded), how long compressing an upload took, how long each request took and how much of that was the network (`net_ms`), how long the preview took to decode, and the total time the visitor waited. It sends them in batches to `/api/metrics`, and only when the activity log is on.
