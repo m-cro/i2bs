@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A loading circle covers the banner preview while the server works on it: while an image is compressed and uploaded, and while a preview is made.
+
+- A picked image shows right away, while it's compressed and uploaded ("Compressing…", then "Uploading…"); the banner preview follows once it's uploaded. HEIC and TIFF show once they're converted, in browsers that can't show them directly.
+
+- Pattern Layers now defaults to 1 (was 6), in the web UI and the CLI (`--layers`). Raise it for more detail; each layer costs another dye and loom step.
+- The web UI can be served publicly (see "Serving it publicly" in the README). It limits requests and processing time per visitor, runs at most 4 heavy jobs at once, and drops the least recently used uploads past 1 GB of memory. It also sends a strict Content-Security-Policy and other security headers, and refuses POSTs from other sites. New: `--client-ip-header` (`I2BS_CLIENT_IP_HEADER`), `--no-rate-limit` (`I2BS_RATE_LIMIT=0`), `I2BS_BUSY_SLOTS` and `I2BS_SESSION_MEMORY_MB`.
+- Images over 100 megapixels are now refused before decoding. Pillow had only warned below 200 megapixels.
+- Auto-crop and the upload's wood guess no longer copy the whole image as 64-bit floats. A 100-megapixel photo took 2.4 GB that way.
+- The preview asks the server for one preview at a time. A change made while one is being drawn is sent once it's back, so a big shape-matched build no longer stacks up several previews on the server.
+- The Docker container runs read-only, with no Linux capabilities and capped memory, CPU and processes. It reads the visitor's address from `CF-Connecting-IP`.
+
 - The upload limit is 10 MB (was 25 MB), after compression; the server refuses anything bigger too.
 - Uploads are compressed in the browser first, keeping their EXIF (GPS included), XMP, IPTC, comments and PNG text. JPEGs and PNGs are re-encoded; WebP, HEIC and TIFF are converted, lossy sources (WebP, HEIC) to JPEG and lossless ones (lossless WebP, TIFF) to PNG. HEIC and TIFF also keep their color profile. HEIC and TIFF are decoded with bundled decoders (libheif and UTIF.js), downloaded only when one is picked.
 - Under the limit, files keep their resolution, and a JPEG or PNG uses the compressed copy only if it's at least 10% smaller. Images with transparency, more than 8 bits per channel, several frames or pages, or (PNGs) a color profile go up as they are unless they're over the limit. Files over the limit are shrunk until they fit.

@@ -2,15 +2,31 @@ services:
   web:
     build: .
     ports:
+      # Localhost only: the public reaches it through the tunnel / reverse proxy.
       - "127.0.0.1:32689:32689"
     volumes:
       # Optional Minecraft client jar (not bundled; supply your own, e.g. ./assets/client.jar).
       - ./assets:/assets:ro
       # Saved uploads, if turned on below.
-      - uploads:/data/uploads
-    # environment:
-    #   I2BS_KEEP_UPLOADS: "1000"  # save the 1000 most recent uploads (off by default)
+      # - ./uploads:/data/uploads
+    environment:
+       # I2BS_KEEP_UPLOADS: "1000"  # save the 1000 most recent uploads (off by default)
+       # The visitor's address, as Cloudflare (via cloudflared) passes it on. Per-visitor
+       # rate limits need it: without it every visitor looks like the tunnel. Use
+       # X-Forwarded-For behind another reverse proxy. Safe only because the port
+       # above is bound to localhost, so requests can't skip the proxy and fake it.
+       I2BS_CLIENT_IP_HEADER: "CF-Connecting-IP"
+       # I2BS_BUSY_SLOTS: "4"            # CPU-heavy jobs at once, for everyone together
+       # I2BS_SESSION_MEMORY_MB: "1024"  # memory for uploaded images between requests
+    # Hardening: nothing in the image needs to be writable but the uploads and /tmp,
+    # no Linux capabilities, and caps on memory, CPU and processes.
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 256
     restart: unless-stopped
-
-volumes:
-  uploads:

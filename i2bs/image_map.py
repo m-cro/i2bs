@@ -131,7 +131,9 @@ def _auto_crop(
     Returns (image, box in original pixels, (slack_x, slack_y) in pixels)."""
     t = b = l = r = 0
     if trim:
-        t, b, l, r = _trim_frame(np.asarray(image, dtype=np.float64))
+        # uint8: _trim_frame only looks at lines near the edges (numpy's mean and std
+        # still work in float64), and a big photo as float64 would be gigabytes.
+        t, b, l, r = _trim_frame(np.asarray(image))
     w, h = image.size
     left, top, right, bottom = 0, 0, w, h
     if (t or b or l or r) and w - l - r >= slot_cols and h - t - b >= block_rows:

@@ -1,8 +1,14 @@
-"""Local web UI for i2bs.
+"""Web UI for i2bs.
 
-Runs entirely on localhost -- it calls the same conversion code the CLI
-uses. Not meant to be exposed to a network; there's no auth and uploaded
-images are processed with no sandboxing beyond what Pillow already does.
+It calls the same conversion code the CLI uses. By default it listens on
+localhost only. To serve it publicly, put it behind a reverse proxy or tunnel
+and tell it which header carries the visitor's address (--client-ip-header,
+e.g. CF-Connecting-IP), so the per-visitor limits (see limits.py) apply to each
+visitor rather than to the proxy. The limits: requests per minute per visitor,
+a few CPU-heavy jobs at once (shared by everyone), a cap on image size in
+pixels, and a memory budget for uploaded images, past which the least recently
+used are dropped. There's no auth; uploads are decoded by Pillow (and
+pillow-heif) with no sandboxing beyond theirs, so keep those up to date.
 Saving uploads to disk is off by default; --keep-uploads N (or $I2BS_KEEP_UPLOADS)
 keeps the N most recent, metadata included, in --archive-dir. HEIC, TIFF and WebP
 uploads are saved as JPEG or PNG (see convert.py); everything else as received.
@@ -24,14 +30,16 @@ import io
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, render_template, request, send_from_directory, url_for
+from flask import Flask, Response, g, jsonify, render_template, request, send_from_directory, url_for
 from PIL import Image
 from werkzeug.exceptions import HTTPException
 
@@ -43,7 +51,8 @@ from . import __version__
 from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
 from .colors import DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
 from .convert import convert_upload
-from .image_io import open_image
+from .image_io import ImageTooLarge, open_image
+from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
 from .palette import (
@@ -66,6 +75,7 @@ KEEP_UPLOADS = 0  # newest uploads kept in ARCHIVE_DIR; 0 (the default) saves no
 _archive_lock = threading.Lock()
 
 MAX_HEIGHT_BLOCKS = 160
+DEFAULT_LAYERS = 1  # pattern layers per banner, shape and color modes (up to MAX_LAYERS)
 MAX_WIDTH_BLOCKS = 300
 PREVIEW_MAX_SIDE = 3000  # px; bigger builds get a scaled-down live preview
 SESSION_TTL_SECONDS = 2 * 60 * 60  # stale uploads and generated files get swept on the next upload
@@ -76,9 +86,117 @@ log = logging.getLogger("i2bs")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # bigger JPEGs and PNGs get shrunk in the browser first
 
+# ---- limits for serving publicly (see limits.py) ----
+CLIENT_IP_ENV_VAR = "I2BS_CLIENT_IP_HEADER"
+RATE_LIMIT_ENV_VAR = "I2BS_RATE_LIMIT"
+BUSY_SLOTS_ENV_VAR = "I2BS_BUSY_SLOTS"
+SESSION_MEMORY_ENV_VAR = "I2BS_SESSION_MEMORY_MB"
+# Header holding the visitor's address, set by a trusted proxy in front (e.g.
+# CF-Connecting-IP, or X-Forwarded-For, whose last entry is used). None: the
+# connection's own address. Only set it when every request comes through that
+# proxy: anyone reaching the server directly could put any address in it.
+CLIENT_IP_HEADER: str | None = None
+RATE_LIMITS_ON = True
+RATES = {  # per visitor: burst, then this many per second
+    "request": Rate(240, 4.0),  # anything, page and assets included
+    "upload": Rate(10, 1 / 20),
+    "preview": Rate(120, 2.0),
+    "generate": Rate(20, 1 / 6),
+    # Seconds spent on CPU-heavy work (a big shape-matched preview can take a
+    # minute): up to 5 minutes at once, then 30 seconds a minute.
+    "work": Rate(300, 0.5),
+}
+_RATE_MESSAGES = {
+    "work": "You've used a lot of processing time. Wait a little, or try a smaller build.",
+    "request": "Too many requests. Wait a moment and try again.",
+    "upload": "Too many uploads. Wait a little before uploading another image.",
+    "preview": "Too many previews. Wait a moment and try again.",
+    "generate": "Too many schematics generated. Wait a little before generating another.",
+}
+_RATE_LIMITED_ENDPOINTS = {"api_upload": "upload", "api_preview": "preview", "api_generate": "generate"}
+rate_limiter = RateLimiter()
+# Decoding uploads, previews and writing schematics: this many at once in all, a few per visitor.
+busy = BusyLimiter(slots=min(4, os.cpu_count() or 1), per_client=2, wait=20)
+# Uploaded images are kept decoded (RGB, 3 bytes a pixel) between requests; past
+# this budget the least recently used are dropped (their pages ask for a re-upload).
+SESSION_MEMORY_BYTES = 1024 * 1024 * 1024
+MAX_SESSIONS = 2000
+
+WAITRESS_THREADS = 16  # more than the busy slots, so pages and assets load while jobs wait
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+def _client_ip() -> str | None:
+    if CLIENT_IP_HEADER:
+        value = request.headers.get(CLIENT_IP_HEADER, "").split(",")[-1].strip()
+        if value:
+            return value
+    return request.remote_addr
+
+
+@app.before_request
+def _guard_request():
+    g.client = client_key(_client_ip())
+    # Every POST comes from the page itself; refuse ones another site's page sends.
+    if request.method == "POST" and request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        return jsonify(error="Cross-site requests aren't allowed."), 403
+    if RATE_LIMITS_ON:
+        rate_limiter.check(g.client, "request", RATES["request"], _RATE_MESSAGES["request"])
+        name = _RATE_LIMITED_ENDPOINTS.get(request.endpoint)
+        if name:
+            rate_limiter.check(g.client, name, RATES[name], _RATE_MESSAGES[name])
+    return None
+
+
+@contextmanager
+def _heavy():
+    """Hold one of the shared slots for CPU-heavy work, charging the visitor for the
+    time it takes. Raises Limited if they're out of time or no slot frees up."""
+    client = getattr(g, "client", "unknown")
+    if RATE_LIMITS_ON:
+        rate_limiter.check(client, "work", RATES["work"], _RATE_MESSAGES["work"], cost=0)
+    with busy.slot(client):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            if RATE_LIMITS_ON:
+                rate_limiter.charge(client, "work", RATES["work"], time.monotonic() - start)
+
+
+@app.errorhandler(Limited)
+def _limited(exc: Limited):
+    res = jsonify(error=str(exc))
+    res.status_code = exc.status
+    res.headers["Retry-After"] = str(exc.retry_after)
+    return res
+
+
+_PAGE_CSP = (
+    "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+    "form-action 'self'; frame-ancestors 'none'"
+)
+_OTHER_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox"
+
+
+@app.after_request
+def _security_headers(response: Response) -> Response:
+    h = response.headers
+    nonce = getattr(g, "csp_nonce", None)
+    h["Content-Security-Policy"] = _PAGE_CSP.format(nonce=nonce) if nonce else _OTHER_CSP
+    h["X-Content-Type-Options"] = "nosniff"
+    h["X-Frame-Options"] = "DENY"
+    h["Referrer-Policy"] = "no-referrer"
+    h["Cross-Origin-Opener-Policy"] = "same-origin"
+    h["Cross-Origin-Resource-Policy"] = "same-origin"
+    h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    if request.path.startswith(("/api/", "/download/")) or nonce:
+        h["Cache-Control"] = "no-store"
+    return response
 
 _INLINE_STYLE = re.compile(r"(<style>)(.*?)(</style>)", re.S)
 _INLINE_SCRIPT = re.compile(r"(<script>)(.*?)(</script>)", re.S)
@@ -142,6 +260,31 @@ _detailed_palette_cache: list | None = None
 _detailed_palette_error: str | None = None
 # token -> {"image": PIL.Image, "name": str, "touched": float}
 _sessions: dict[str, dict] = {}
+_sessions_lock = threading.Lock()
+
+
+def _session_bytes(session: dict) -> int:
+    return session["image"].width * session["image"].height * 3
+
+
+def _store_session(token: str, session: dict) -> None:
+    """Keep a new upload, dropping the least recently used others past the memory budget."""
+    with _sessions_lock:
+        _sessions[token] = session
+        total = sum(_session_bytes(s) for s in _sessions.values())
+        for old in sorted(_sessions, key=lambda t: _sessions[t]["touched"]):
+            if total <= SESSION_MEMORY_BYTES and len(_sessions) <= MAX_SESSIONS:
+                break
+            if old != token:
+                total -= _session_bytes(_sessions.pop(old))
+
+
+def _get_session(token) -> dict | None:
+    with _sessions_lock:
+        session = _sessions.get(token) if isinstance(token, str) else None
+        if session is not None:
+            session["touched"] = time.time()
+        return session
 
 
 _textures_cache = None
@@ -280,8 +423,9 @@ def _make_grid(image, settings):
 
 def _sweep_sessions():
     cutoff = time.time() - SESSION_TTL_SECONDS
-    for token in [t for t, s in _sessions.items() if s["touched"] < cutoff]:
-        _sessions.pop(token, None)
+    with _sessions_lock:
+        for token in [t for t, s in _sessions.items() if s["touched"] < cutoff]:
+            _sessions.pop(token, None)
     # Generated schematics live in WORK_DIR/<token>/ -- remove old ones too.
     for child in WORK_DIR.iterdir():
         try:
@@ -380,9 +524,9 @@ def _parse_settings(args) -> dict:
         raise SettingsError("Pick at least one wood for mixed wood.")
 
     try:
-        layers = int(args.get("layers", MAX_LAYERS))
+        layers = int(args.get("layers", DEFAULT_LAYERS))
     except (TypeError, ValueError):
-        layers = MAX_LAYERS
+        layers = DEFAULT_LAYERS
     layers = max(1, min(layers, MAX_LAYERS))
     auto_crop = str(args.get("auto_crop", "")).lower() in ("1", "true", "on")
     auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
@@ -418,12 +562,12 @@ def _parse_settings(args) -> dict:
 def _background_rgb(image: Image.Image) -> np.ndarray:
     """Median color of the image's outer edge, a good guess at its background.
     The shelf wood shows around every banner, so it should blend with that."""
-    arr = np.asarray(image, dtype=np.float64)
+    arr = np.asarray(image)  # uint8: only the edge strips become floats (a big photo would be gigabytes)
     h, w = arr.shape[:2]
     m = max(1, min(h, w) // 20)
     edge = np.concatenate([arr[:m].reshape(-1, 3), arr[-m:].reshape(-1, 3),
                            arr[:, :m].reshape(-1, 3), arr[:, -m:].reshape(-1, 3)])
-    return np.median(edge, axis=0)
+    return np.median(edge.astype(np.float64), axis=0)
 
 
 def _nearest_wood(avg_rgb) -> str:
@@ -445,7 +589,8 @@ def _hex(rgb):
 
 @app.route("/", methods=["GET"])
 def index():
-    return _minify_page(render_template(
+    g.csp_nonce = secrets.token_urlsafe(16)  # only the page's own inline script may run
+    page = _minify_page(render_template(
         "index.html",
         jar=_jar_status(),
         has_logo=theme_assets.has_logo(),
@@ -458,6 +603,7 @@ def index():
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
         max_upload=MAX_UPLOAD_BYTES,
     ))
+    return page.replace("<script>", f'<script nonce="{g.csp_nonce}">')
 
 
 @app.route("/theme-tex/<name>")
@@ -482,45 +628,48 @@ def api_upload():
     if file is None or file.filename == "":
         return jsonify(error="Choose an image file first."), 400
     data = file.read()
-    try:
-        image = open_image(io.BytesIO(data)).convert("RGB")
-    except Exception:
-        return jsonify(error="Couldn't read that as an image."), 400
+    with _heavy():
+        try:
+            image = open_image(io.BytesIO(data), max_pixels=MAX_IMAGE_PIXELS).convert("RGB")
+        except ImageTooLarge:
+            return jsonify(error=f"That image has too many pixels (the limit is {MAX_IMAGE_PIXELS // 1_000_000} megapixels)."), 400
+        except Exception:
+            return jsonify(error="Couldn't read that as an image."), 400
 
-    token = uuid.uuid4().hex[:12]
-    _archive_upload(data, file.filename, token)
-    _sessions[token] = {"image": image, "name": _safe_stem(file.filename), "touched": time.time()}
+        token = uuid.uuid4().hex[:12]
+        _archive_upload(data, file.filename, token)
+        _store_session(token, {"image": image, "name": _safe_stem(file.filename), "touched": time.time()})
 
-    thumb = image.copy()
-    thumb.thumbnail((640, 640))
-    return jsonify(
-        token=token,
-        width=image.width,
-        height=image.height,
-        thumbnail=_png_data_url(thumb),
-        suggested_wood=_nearest_wood(_background_rgb(image)),
-    )
+        thumb = image.copy()
+        thumb.thumbnail((640, 640))
+        return jsonify(
+            token=token,
+            width=image.width,
+            height=image.height,
+            thumbnail=_png_data_url(thumb),
+            suggested_wood=_nearest_wood(_background_rgb(image)),
+        )
 
 
 @app.route("/api/preview", methods=["GET"])
 def api_preview():
-    token = request.args.get("token", "")
-    session = _sessions.get(token)
+    session = _get_session(request.args.get("token", ""))
     if session is None:
         return jsonify(error="Upload an image first (session expired)."), 404
-    session["touched"] = time.time()
 
     settings = _parse_settings(request.args)
-    try:
-        grid, palette_size, palette = _make_grid(session["image"], settings)
-    except FileNotFoundError as exc:
-        return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
-    _attach_real_banner_tiles(grid)
-    woods_used = _woods_used(grid, settings)
-    preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
+    with _heavy():
+        try:
+            grid, palette_size, palette = _make_grid(session["image"], settings)
+        except FileNotFoundError as exc:
+            return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
+        _attach_real_banner_tiles(grid)
+        woods_used = _woods_used(grid, settings)
+        preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
+        preview_url = _png_data_url(preview_img)
 
     return jsonify(
-        preview=_png_data_url(preview_img),
+        preview=preview_url,
         block_cols=grid.block_cols,
         block_rows=grid.block_rows,
         banner_cols=grid.block_cols * 3,
@@ -537,17 +686,26 @@ def api_preview():
 
 @app.route("/api/generate", methods=["POST"])
 def api_generate():
-    data = request.get_json(silent=True) or {}
-    token = data.get("token", "")
-    session = _sessions.get(token)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    session = _get_session(data.get("token", ""))
     if session is None:
         return jsonify(error="Upload an image first (session expired)."), 404
-    session["touched"] = time.time()
 
     settings = _parse_settings(data)
     wood = settings["wood"]
-    formats = [f for f in data.get("formats", ["litematic"]) if f in ("schem", "litematic", "nbt")] or ["litematic"]
+    formats = data.get("formats")
+    if not isinstance(formats, list):
+        formats = []
+    formats = list(dict.fromkeys(f for f in formats if f in ("schem", "litematic", "nbt"))) or ["litematic"]
 
+    _sweep_sessions()  # generated files are swept too
+    with _heavy():
+        return _write_schematics(session, settings, wood, formats)
+
+
+def _write_schematics(session, settings, wood, formats):
     try:
         grid, palette_size, palette = _make_grid(session["image"], settings)
     except FileNotFoundError as exc:
@@ -598,10 +756,19 @@ def download(token, filename):
     return send_from_directory(out_dir, filename, as_attachment=True)
 
 
+def _env_int(parser, name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        parser.error(f"${name}: not a whole number: {os.environ[name]!r}")
+
+
 def main(argv: list[str] | None = None) -> None:
-    global ARCHIVE_DIR, KEEP_UPLOADS
-    parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI locally.")
-    parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; don't expose it to a network you don't trust.")
+    global ARCHIVE_DIR, KEEP_UPLOADS, CLIENT_IP_HEADER, RATE_LIMITS_ON, SESSION_MEMORY_BYTES
+    parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI.")
+    parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; to serve it publicly, put a reverse proxy or tunnel in front and set --client-ip-header.")
+    parser.add_argument("--client-ip-header", default=None, metavar="HEADER", help=f"Header your proxy puts the visitor's IP address in, e.g. CF-Connecting-IP or X-Forwarded-For (default: ${CLIENT_IP_ENV_VAR}, else none: use the connection's address). Without it, everyone behind the proxy shares one set of rate limits. Only set it if the server can't be reached except through that proxy.")
+    parser.add_argument("--no-rate-limit", action="store_true", help=f"Turn off the per-visitor request limits (or set ${RATE_LIMIT_ENV_VAR}=0)")
     parser.add_argument("--port", type=int, default=32689, help="Port (default: 32689)")
     parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/color modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -619,11 +786,12 @@ def main(argv: list[str] | None = None) -> None:
         ARCHIVE_DIR = Path(args.archive_dir).expanduser()
     keep = args.keep_uploads
     if keep is None:
-        try:
-            keep = int(os.environ.get(KEEP_ENV_VAR) or 0)
-        except ValueError:
-            parser.error(f"${KEEP_ENV_VAR}: not a whole number: {os.environ[KEEP_ENV_VAR]!r}")
+        keep = _env_int(parser, KEEP_ENV_VAR, 0)
     KEEP_UPLOADS = max(0, keep)
+    CLIENT_IP_HEADER = (args.client_ip_header or os.environ.get(CLIENT_IP_ENV_VAR) or "").strip() or None
+    RATE_LIMITS_ON = not args.no_rate_limit and os.environ.get(RATE_LIMIT_ENV_VAR, "1").strip().lower() not in ("0", "false", "off", "no")
+    busy.configure(_env_int(parser, BUSY_SLOTS_ENV_VAR, busy.slots), busy.per_client, busy.wait)
+    SESSION_MEMORY_BYTES = max(64, _env_int(parser, SESSION_MEMORY_ENV_VAR, SESSION_MEMORY_BYTES >> 20)) << 20
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     status = _jar_status()
@@ -635,6 +803,10 @@ def main(argv: list[str] | None = None) -> None:
         log.warning("No Minecraft client jar found -- shape-matched and closest-average modes are disabled. %s", status["message"])
     if KEEP_UPLOADS:
         log.info("Saving the %d most recent uploads to %s", KEEP_UPLOADS, ARCHIVE_DIR)
+    log.info(
+        "Rate limits %s; visitor address from %s; %d busy slot(s); %d MB for uploaded images",
+        "on" if RATE_LIMITS_ON else "OFF", CLIENT_IP_HEADER or "the connection", busy.slots, SESSION_MEMORY_BYTES >> 20,
+    )
     if args.open:
         import threading, webbrowser
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()
@@ -642,7 +814,13 @@ def main(argv: list[str] | None = None) -> None:
         app.run(host=args.host, port=args.port, debug=True)
     else:
         from waitress import serve  # production WSGI server; no Werkzeug debugger or dev-server warning
-        serve(app, host=args.host, port=args.port, threads=4)
+        serve(
+            app, host=args.host, port=args.port, threads=WAITRESS_THREADS,
+            connection_limit=200, channel_timeout=60, asyncore_use_poll=True,
+            # Refuse oversized bodies while reading them, before Flask sees them.
+            max_request_body_size=MAX_UPLOAD_BYTES + 1024 * 1024, max_request_header_size=64 * 1024,
+            ident="i2bs",
+        )
 
 
 if __name__ == "__main__":

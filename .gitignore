@@ -19,3 +19,6 @@ docs/demo/build/
 
 # Local Minecraft client jar for the Docker deployment (not redistributable)
 assets/
+
+# Saved uploads (Docker bind mount)
+/uploads/

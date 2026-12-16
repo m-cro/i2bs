@@ -365,6 +365,14 @@
     border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: -2px; margin-right: 0.4rem;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  /* Big loading circle over the banner preview while the server works on it */
+  .preview-wrap { position: relative; }
+  .preview-wrap.loading { min-height: 140px; }
+  .preview-loading {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    pointer-events: none; background: color-mix(in srgb, var(--well) 35%, transparent);
+  }
+  .preview-loading .spinner { width: 44px; height: 44px; border-width: 4px; margin: 0; vertical-align: 0; }
   .tag { font-size: 0.76rem; color: var(--muted); font-family: var(--font-ui); letter-spacing: 0; font-weight: 500; }
 
 
@@ -397,7 +405,11 @@
   @keyframes cloud-drift { to { background-position-x: -2560px; } }
   .wordmark, .tagline { text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35); }
 
-  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    /* Except loading circles: a still one looks frozen. Slower, but still turning. */
+    .spinner { animation: spin 1.4s linear infinite !important; }
+  }
 </style>
 </head>
 <body>
@@ -494,7 +506,7 @@
           </div>
           <div>
             <div class="compare-label"><span id="previewLabel">Matched</span></div>
-            <div class="img-wrap"><img id="previewImg" alt="Matched banner preview"></div>
+            <div class="img-wrap preview-wrap" id="previewWrap"><img id="previewImg" alt="Matched banner preview"><div id="previewLoading" class="preview-loading hidden" role="status" aria-label="Loading"><span class="spinner"></span></div></div>
           </div>
         </div>
 
@@ -572,8 +584,8 @@
       </fieldset>
 
       <fieldset class="divided" id="layersField">
-        <legend><span>Pattern Layers</span><output id="layersVal">6</output></legend>
-        <input type="range" id="layersRange" min="1" max="6" value="6" step="1" aria-label="Pattern layers per banner">
+        <legend><span>Pattern Layers</span><output id="layersVal">1</output></legend>
+        <input type="range" id="layersRange" min="1" max="6" value="1" step="1" aria-label="Pattern layers per banner">
       </fieldset>
 
       <fieldset class="divided" id="fidelityField">
@@ -611,6 +623,7 @@ const WOOD_HEXES = {{ wood_hexes|tojson }};
 const MAX_UPLOAD = {{ max_upload|tojson }};
 let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null };
 let previewTimer = null, previewSeq = 0, previewAbort = null;
+let previewBusy = false, previewAgain = false;  // one preview request at a time (see runPreview)
 
 const show = (el, visible) => el.classList.toggle('hidden', !visible);
 const currentMode = () => document.querySelector('input[name=mode]:checked').value;
@@ -633,7 +646,11 @@ async function api(url, opts) {
   catch (e) { if (e.name === 'AbortError') throw e; throw new Error("Can't reach the i2bs server. Is it still running?"); }
   let data = null;
   try { data = await res.json(); } catch (_) { /* non-JSON body */ }
-  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `Request failed (${res.status})`);
+    err.status = res.status; err.retryAfter = Number(res.headers.get('Retry-After')) || 0;
+    throw err;
+  }
   if (!data) throw new Error('The server sent an unexpected response');
   return data;
 }
@@ -782,12 +799,34 @@ function isImageFile(f) { return f.type.startsWith('image/') || /\.(heic|heif|ti
 
 function showUploadError(msg) { $('uploadError').textContent = msg; show($('uploadError'), true); }
 
+// The picked file, shown in the browser while it's compressed and uploaded (the
+// server's upright thumbnail replaces it once the upload is done).
+let uploadSeq = 0, localImageUrl = null;
+function setOriginalImage(src) {
+  if (localImageUrl && src !== localImageUrl) { URL.revokeObjectURL(localImageUrl); localImageUrl = null; }
+  if (src) $('originalImg').src = src; else $('originalImg').removeAttribute('src');
+}
+// A file the browser can't show (HEIC, TIFF) stays blank rather than a broken-image icon.
+$('originalImg').addEventListener('error', () => { $('originalImg').style.visibility = 'hidden'; });
+$('originalImg').addEventListener('load', () => { $('originalImg').style.visibility = ''; });
+function showLocalImage(file) {
+  setOriginalImage(null);
+  localImageUrl = URL.createObjectURL(file);
+  setOriginalImage(localImageUrl);
+}
+
+function showPreviewBusy(on) {
+  show($('previewSpinner'), on); show($('previewLoading'), on);
+  $('previewWrap').classList.toggle('loading', on);
+}
+
 function resetToEmptyState() {
-  clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++;
+  uploadSeq++; setOriginalImage(null);
+  clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++; previewAgain = false;
   state.token = null; state.suggestedWood = null; state.cropRect = null; state.cropBox = null; state.exceedsStructureLimit = false;
   show($('changeImageBtn'), false); fileInput.value = '';
   show($('previewContent'), false); show($('previewPlaceholder'), true);
-  show($('previewError'), false); show($('previewSpinner'), false); $('previewStatus').textContent = '';
+  show($('previewError'), false); showPreviewBusy(false); $('previewStatus').textContent = '';
   updateStructureWarning(); show($('woodSuggest'), false);
   $('downloads').innerHTML = ''; show($('generateWarning'), false); show($('generateError'), false);
   $('generateBtn').disabled = true; $('generateStatus').textContent = '';
@@ -811,30 +850,51 @@ function loadCompressor() {
 async function uploadFile(file) {
   show($('uploadError'), false);
   if (!isImageFile(file)) return showUploadError("That doesn't look like an image file");
-  show($('previewSpinner'), true); $('previewStatus').textContent = 'Preparing image';
+  // Show the image straight away, from the file itself; the banner preview follows once it's uploaded.
+  resetToEmptyState();
+  const mySeq = uploadSeq;
+  showLocalImage(file);
+  $('fileName').textContent = file.name || 'Pasted image'; $('fileName').title = file.name || '';
+  $('fileDims').textContent = '';
+  $('originalImg').decode().then(() => {
+    if (mySeq === uploadSeq && !$('fileDims').textContent) $('fileDims').textContent = `${$('originalImg').naturalWidth} × ${$('originalImg').naturalHeight}`;
+  }, () => {});  // HEIC and TIFF: most browsers can't show them until they're converted
+  $('previewImg').removeAttribute('src');
+  ['statBlocks', 'statBanners', 'statPalette'].forEach(id => { $(id).textContent = '–'; });
+  show($('previewPlaceholder'), false); show($('previewContent'), true); show($('changeImageBtn'), true);
+  showPreviewBusy(true); $('previewStatus').textContent = 'Compressing…';
+
   const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
-  show($('previewSpinner'), false); $('previewStatus').textContent = '';
+  if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
   const upload = compressed || file;
   // The server refuses anything over the limit too; this just says so sooner.
   if (upload.size > SHRINK_TARGET) {
+    resetToEmptyState();
     return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
   }
+  if (compressed && !$('originalImg').naturalWidth) showLocalImage(compressed);  // a converted HEIC/TIFF can be shown now
+  $('previewStatus').textContent = 'Uploading…';
   const fd = new FormData();
   fd.append('image', upload, upload.name || 'pasted-image.png');
   try {
     const data = await api('/api/upload', { method: 'POST', body: fd });
+    if (mySeq !== uploadSeq) return;
+    showPreviewBusy(false); $('previewStatus').textContent = '';
     state.token = data.token; state.cropRect = null; state.cropBox = null;
     state.suggestedWood = data.suggested_wood;
     if (data.suggested_wood && !isMixedWood()) { $('woodSelect').value = data.suggested_wood; paintWoodSwatch(); }
     $('fileName').textContent = file.name || 'Pasted image'; $('fileName').title = file.name || '';
     $('fileDims').textContent = `${data.width} × ${data.height}`;
-    $('originalImg').src = data.thumbnail;
+    setOriginalImage(data.thumbnail);
     show($('changeImageBtn'), true);
     show($('previewPlaceholder'), false); show($('previewContent'), true);
     $('downloads').innerHTML = ''; show($('generateWarning'), false); show($('generateError'), false);
     refreshGenerateEnabled(); $('generateStatus').textContent = '';
     updateWoodSuggestion(); schedulePreview(0);
-  } catch (err) { showUploadError(err.message); }
+  } catch (err) {
+    if (mySeq !== uploadSeq) return;
+    resetToEmptyState(); showUploadError(err.message);
+  }
 }
 
 function updateStructureWarning() {
@@ -863,20 +923,23 @@ function paintQuality(err) {
 
 async function runPreview() {
   const mySeq = ++previewSeq;
-  if (previewAbort) previewAbort.abort();
   if (needsColors()) {  // nothing to match against; don't bother the server
-    show($('previewSpinner'), false); $('previewStatus').textContent = '';
+    showPreviewBusy(false); $('previewStatus').textContent = '';
     $('previewError').textContent = isMixedWood() && !selectedWoods().length
       ? 'Pick at least one wood under Build settings to see a preview'
       : 'Pick at least one color in the Color mode panel to see a preview';
     show($('previewError'), true);
     return;
   }
+  // While a preview is still being made, don't start another (the server would make
+  // both): ask again once it's back, with whatever the settings are by then.
+  if (previewBusy) { previewAgain = true; return; }
+  previewBusy = true;
   previewAbort = new AbortController();
   const s = currentSettings();
   $('heightVal').textContent = s.height;
   if (!s.lock_aspect) $('widthVal').textContent = s.width;
-  show($('previewSpinner'), true);
+  showPreviewBusy(true);
   $('previewStatus').textContent = 'Updating…';
   $('previewImg').classList.add('stale');
   show($('previewError'), false);
@@ -905,10 +968,17 @@ async function runPreview() {
     $('previewImg').classList.remove('stale');
   } catch (err) {
     if (err.name === 'AbortError' || mySeq !== previewSeq) return;
+    if ((err.status === 429 || err.status === 503) && err.retryAfter) {  // busy or rate-limited: try again soon
+      $('previewStatus').textContent = 'Server busy, retrying…';
+      schedulePreview(Math.min(err.retryAfter, 60) * 1000);
+      return;
+    }
     $('previewError').textContent = err.message; show($('previewError'), true);
     $('previewStatus').textContent = ''; $('previewImg').classList.remove('stale');
   } finally {
-    if (mySeq === previewSeq) show($('previewSpinner'), false);
+    previewBusy = false;
+    if (mySeq === previewSeq) showPreviewBusy(false);
+    if (previewAgain) { previewAgain = false; if (state.token) runPreview(); }
   }
 }
 

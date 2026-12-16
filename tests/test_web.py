@@ -1,4 +1,5 @@
 import io
+import re
 
 import pytest
 from PIL import Image
@@ -11,6 +12,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "WORK_DIR", tmp_path / "work")
     (tmp_path / "work").mkdir()
     web._sessions.clear()
+    web.rate_limiter.reset()
     web.app.config["TESTING"] = False  # exercise the real error handlers
     return web.app.test_client()
 
@@ -292,7 +294,7 @@ def test_background_images_without_a_jar_use_flat_stand_ins(client, monkeypatch,
     assert b'id="lockAspectCheck"' in client.get("/").data
 
 
-@pytest.mark.parametrize("raw, expected", [(None, 6), ("3", 3), ("9", 6), ("0", 1), ("abc", 6)])
+@pytest.mark.parametrize("raw, expected", [(None, 1), ("3", 3), ("9", 6), ("0", 1), ("abc", 1)])
 def test_layers_setting_is_clamped(raw, expected):
     args = {} if raw is None else {"layers": raw}
     assert web._parse_settings(args)["layers"] == expected
@@ -353,13 +355,15 @@ def test_page_is_gzipped_when_the_browser_accepts_it(client):
     zipped = client.get("/", headers={"Accept-Encoding": "gzip, deflate, br"})
     assert "Content-Encoding" not in plain.headers
     assert zipped.headers["Content-Encoding"] == "gzip" and zipped.headers["Vary"] == "Accept-Encoding"
-    assert gzip.decompress(zipped.data) == plain.data and len(zipped.data) < len(plain.data) / 2
+    unzipped = gzip.decompress(zipped.data)
+    nonce = lambda body: re.sub(rb'nonce="[^"]+"', b"", body)  # fresh on every page load
+    assert nonce(unzipped) == nonce(plain.data) and len(zipped.data) < len(plain.data) / 2
 
 
 def test_inline_css_and_js_are_minified(client):
     page = client.get("/").get_data(as_text=True)
     style = page.split("<style>")[1].split("</style>")[0]
-    script = page.split("<script>")[1].split("</script>")[0]
+    script = page.split("<script nonce=")[1].split(">", 1)[1].split("</script>")[0]
     assert "\n  " not in style and "/*" not in style
     assert "\n\n" not in script and "// " not in script.replace("https://", "").replace("http://", "")
     assert "const JAR=" in script or "const JAR =" in script  # server-filled values survive
