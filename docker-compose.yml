@@ -6,4 +6,11 @@ services:
     volumes:
       # Optional Minecraft client jar (not bundled; supply your own, e.g. ./assets/client.jar).
       - ./assets:/assets:ro
+      # Saved uploads, if turned on below.
+      - uploads:/data/uploads
+    # environment:
+    #   I2BS_KEEP_UPLOADS: "1000"  # save the 1000 most recent uploads (off by default)
     restart: unless-stopped
+
+volumes:
+  uploads:

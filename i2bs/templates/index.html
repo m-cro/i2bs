@@ -482,8 +482,8 @@
       <div id="previewPlaceholder" class="preview-empty" role="button" tabindex="0">
         <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
         <h2>Drop Your Image Here</h2>
-        <div class="dz-sub">or click to browse &middot; PNG, JPG, HEIC, WebP &middot; up to 25&nbsp;MB &middot; or paste</div>
-        <input type="file" id="fileInput" accept="image/*,.heic,.heif">
+        <div class="dz-sub">or click to browse &middot; PNG, JPG, HEIC, WebP, TIFF &middot; or paste</div>
+        <input type="file" id="fileInput" accept="image/*,.heic,.heif,.tif,.tiff">
       </div>
 
       <div id="previewContent" class="hidden">
@@ -608,7 +608,7 @@
 const $ = (id) => document.getElementById(id);
 const JAR = {{ jar|tojson }};
 const WOOD_HEXES = {{ wood_hexes|tojson }};
-const MAX_UPLOAD = 25 * 1024 * 1024;
+const MAX_UPLOAD = {{ max_upload|tojson }};
 let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null };
 let previewTimer = null, previewSeq = 0, previewAbort = null;
 
@@ -777,8 +777,8 @@ window.addEventListener('paste', (e) => {
 fileInput.addEventListener('change', () => { if (fileInput.files.length) uploadFile(fileInput.files[0]); });
 $('changeImageBtn').addEventListener('click', resetToEmptyState);
 
-// HEIC/HEIF often arrive with an empty MIME type outside Safari, so also go by extension
-function isImageFile(f) { return f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name || ''); }
+// HEIC/HEIF (and sometimes TIFF) arrive with an empty MIME type outside Safari, so also go by extension
+function isImageFile(f) { return f.type.startsWith('image/') || /\.(heic|heif|tiff?)$/i.test(f.name || ''); }
 
 function showUploadError(msg) { $('uploadError').textContent = msg; show($('uploadError'), true); }
 
@@ -793,12 +793,34 @@ function resetToEmptyState() {
   $('generateBtn').disabled = true; $('generateStatus').textContent = '';
 }
 
+// ---- compressing uploads (static/compress.js, loaded on the first upload) ----
+// The multipart framing counts toward the server's limit, so files aim a bit under it.
+const SHRINK_TARGET = MAX_UPLOAD - 64 * 1024;
+const STATIC_URL = {{ url_for('static', filename='')|tojson }};
+let compressorLoad = null;
+function loadCompressor() {
+  return compressorLoad ||= new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = STATIC_URL + 'compress.js?v={{ version }}';
+    s.onload = resolve;
+    s.onerror = () => { compressorLoad = null; reject(new Error("Couldn't load the image compressor")); };
+    document.head.appendChild(s);
+  });
+}
+
 async function uploadFile(file) {
   show($('uploadError'), false);
   if (!isImageFile(file)) return showUploadError("That doesn't look like an image file");
-  if (file.size > MAX_UPLOAD) return showUploadError('That file is too large (the limit is 25 MB)');
+  show($('previewSpinner'), true); $('previewStatus').textContent = 'Preparing image';
+  const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
+  show($('previewSpinner'), false); $('previewStatus').textContent = '';
+  const upload = compressed || file;
+  // The server refuses anything over the limit too; this just says so sooner.
+  if (upload.size > SHRINK_TARGET) {
+    return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
+  }
   const fd = new FormData();
-  fd.append('image', file, file.name || 'pasted-image.png');
+  fd.append('image', upload, upload.name || 'pasted-image.png');
   try {
     const data = await api('/api/upload', { method: 'POST', body: fd });
     state.token = data.token; state.cropRect = null; state.cropBox = null;

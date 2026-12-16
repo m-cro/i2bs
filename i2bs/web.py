@@ -3,6 +3,9 @@
 Runs entirely on localhost -- it calls the same conversion code the CLI
 uses. Not meant to be exposed to a network; there's no auth and uploaded
 images are processed with no sandboxing beyond what Pillow already does.
+Saving uploads to disk is off by default; --keep-uploads N (or $I2BS_KEEP_UPLOADS)
+keeps the N most recent, metadata included, in --archive-dir. HEIC, TIFF and WebP
+uploads are saved as JPEG or PNG (see convert.py); everything else as received.
 The shape-matched and closest-average modes and the real-banner preview read textures from your
 own local Minecraft client jar, which is why this isn't a hosted service.
 
@@ -23,6 +26,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -38,6 +42,7 @@ import rjsmin
 from . import __version__
 from .assets import JAR_ENV_VAR, BannerTextures, find_client_jar
 from .colors import DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dye_names, parse_wood_names
+from .convert import convert_upload
 from .image_io import open_image
 from .image_map import attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces
 from .litematic_writer import write_litematic
@@ -52,6 +57,14 @@ from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
 WORK_DIR = Path(tempfile.gettempdir()) / "i2bs_web"
 WORK_DIR.mkdir(exist_ok=True)
 
+# Optionally, uploads that decode are also saved here. Kept apart from WORK_DIR,
+# whose children get swept after SESSION_TTL_SECONDS.
+ARCHIVE_ENV_VAR = "I2BS_ARCHIVE_DIR"
+KEEP_ENV_VAR = "I2BS_KEEP_UPLOADS"
+ARCHIVE_DIR = Path(os.environ.get(ARCHIVE_ENV_VAR) or Path.home() / ".i2bs" / "uploads")
+KEEP_UPLOADS = 0  # newest uploads kept in ARCHIVE_DIR; 0 (the default) saves none
+_archive_lock = threading.Lock()
+
 MAX_HEIGHT_BLOCKS = 160
 MAX_WIDTH_BLOCKS = 300
 PREVIEW_MAX_SIDE = 3000  # px; bigger builds get a scaled-down live preview
@@ -61,8 +74,10 @@ TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
 
 log = logging.getLogger("i2bs")
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # bigger JPEGs and PNGs get shrunk in the browser first
+
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25MB upload cap
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _INLINE_STYLE = re.compile(r"(<style>)(.*?)(</style>)", re.S)
@@ -114,7 +129,7 @@ def _http_error(exc: HTTPException):
     """The frontend always calls res.json(), so even framework errors (413, 404,
     405...) must come back as JSON rather than an HTML error page."""
     if exc.code == 413:
-        return jsonify(error="That file is too large (the limit is 25 MB)."), 413
+        return jsonify(error=f"That file is too large (the limit is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."), 413
     return jsonify(error=exc.description or exc.name), exc.code
 
 
@@ -282,6 +297,36 @@ def _safe_stem(name: str) -> str:
     return stem[:64] or "i2bs"
 
 
+def _archive_upload(data: bytes, filename: str, token: str) -> None:
+    """Save an upload (HEIC, TIFF and WebP converted to JPEG or PNG, everything else
+    exactly as received), then drop all but the newest KEEP_UPLOADS.
+
+    Names start with a nanosecond timestamp, so sorting them sorts by age. Failing
+    to save is logged and otherwise ignored: the upload itself still works."""
+    if KEEP_UPLOADS <= 0:
+        return
+    ext = Path(filename).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+        ext = ".bin"
+    try:
+        converted = convert_upload(data)
+    except Exception as exc:  # keep the original rather than lose the upload
+        log.warning("Couldn't convert the upload, saving it as received: %s", exc)
+        converted = None
+    if converted:
+        data, ext = converted
+    name = f"{time.time_ns()}_{token}_{_safe_stem(filename)}{ext}"
+    try:
+        with _archive_lock:
+            ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+            (ARCHIVE_DIR / name).write_bytes(data)
+            saved = sorted(p for p in ARCHIVE_DIR.iterdir() if p.is_file() and p.name[:1].isdigit())
+            for old in saved[:-KEEP_UPLOADS]:
+                old.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("Couldn't save the upload to %s: %s", ARCHIVE_DIR, exc)
+
+
 def _jar_status() -> dict:
     try:
         jar = find_client_jar(None)
@@ -411,6 +456,7 @@ def index():
         default_colors=list(DYE_COLORS),
         dyes={name: _hex(c) for name, c in DYE_COLORS.items()},
         wood_hexes={name: _hex(c) for name, c in WOOD_COLORS.items()},
+        max_upload=MAX_UPLOAD_BYTES,
     ))
 
 
@@ -435,12 +481,14 @@ def api_upload():
     file = request.files.get("image")
     if file is None or file.filename == "":
         return jsonify(error="Choose an image file first."), 400
+    data = file.read()
     try:
-        image = open_image(file.stream).convert("RGB")
+        image = open_image(io.BytesIO(data)).convert("RGB")
     except Exception:
         return jsonify(error="Couldn't read that as an image."), 400
 
     token = uuid.uuid4().hex[:12]
+    _archive_upload(data, file.filename, token)
     _sessions[token] = {"image": image, "name": _safe_stem(file.filename), "touched": time.time()}
 
     thumb = image.copy()
@@ -551,11 +599,14 @@ def download(token, filename):
 
 
 def main(argv: list[str] | None = None) -> None:
+    global ARCHIVE_DIR, KEEP_UPLOADS
     parser = argparse.ArgumentParser(prog="i2bs-web", description="Run the i2bs web UI locally.")
     parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1). The app has no auth; don't expose it to a network you don't trust.")
     parser.add_argument("--port", type=int, default=32689, help="Port (default: 32689)")
     parser.add_argument("--assets", default=None, metavar="JAR", help="Path to a Minecraft client jar (for shape/color modes and real banner previews); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--archive-dir", default=None, metavar="DIR", help=f"Where uploaded images are saved (default: ${ARCHIVE_ENV_VAR}, else ~/.i2bs/uploads)")
+    parser.add_argument("--keep-uploads", type=int, default=None, metavar="N", help=f"Save uploads to disk, keeping the N most recent (default: ${KEEP_ENV_VAR}, else 0: save none)")
     parser.add_argument("--open", action="store_true", help="Open the UI in your browser on start")
     parser.add_argument("--debug", action="store_true", help="Flask debug mode (auto-reload; never enable on an exposed host)")
     args = parser.parse_args(argv)
@@ -564,6 +615,15 @@ def main(argv: list[str] | None = None) -> None:
         if not jar.is_file():
             parser.error(f"--assets: not a file: {jar}")
         os.environ[JAR_ENV_VAR] = str(jar)
+    if args.archive_dir:
+        ARCHIVE_DIR = Path(args.archive_dir).expanduser()
+    keep = args.keep_uploads
+    if keep is None:
+        try:
+            keep = int(os.environ.get(KEEP_ENV_VAR) or 0)
+        except ValueError:
+            parser.error(f"${KEEP_ENV_VAR}: not a whole number: {os.environ[KEEP_ENV_VAR]!r}")
+    KEEP_UPLOADS = max(0, keep)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     status = _jar_status()
@@ -573,6 +633,8 @@ def main(argv: list[str] | None = None) -> None:
         log.info("Minecraft textures: %s", status["jar"])
     else:
         log.warning("No Minecraft client jar found -- shape-matched and closest-average modes are disabled. %s", status["message"])
+    if KEEP_UPLOADS:
+        log.info("Saving the %d most recent uploads to %s", KEEP_UPLOADS, ARCHIVE_DIR)
     if args.open:
         import threading, webbrowser
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()

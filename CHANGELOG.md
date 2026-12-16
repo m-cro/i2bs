@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The upload limit is 10 MB (was 25 MB), after compression; the server refuses anything bigger too.
+- Uploads are compressed in the browser first, keeping their EXIF (GPS included), XMP, IPTC, comments and PNG text. JPEGs and PNGs are re-encoded; WebP, HEIC and TIFF are converted, lossy sources (WebP, HEIC) to JPEG and lossless ones (lossless WebP, TIFF) to PNG. HEIC and TIFF also keep their color profile. HEIC and TIFF are decoded with bundled decoders (libheif and UTIF.js), downloaded only when one is picked.
+- Under the limit, files keep their resolution, and a JPEG or PNG uses the compressed copy only if it's at least 10% smaller. Images with transparency, more than 8 bits per channel, several frames or pages, or (PNGs) a color profile go up as they are unless they're over the limit. Files over the limit are shrunk until they fit.
+
 ## 1.1.3
 
 - "Color Mode" is now "Pattern Mode". Custom Colors is now Plain Banners (`--mode plain`), and All Dyes is gone: it was Plain Banners with every color picked. `--mode custom` and `--mode all` still work.

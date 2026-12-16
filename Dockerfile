@@ -7,8 +7,13 @@ COPY pyproject.toml README.md LICENSE ./
 COPY i2bs ./i2bs
 RUN pip install --no-cache-dir .
 
-RUN useradd --system --no-create-home --uid 10001 i2bs
+RUN useradd --system --no-create-home --uid 10001 i2bs \
+    && mkdir -p /data/uploads && chown i2bs /data/uploads
 USER i2bs
+
+# Saving uploads is off unless I2BS_KEEP_UPLOADS is set (e.g. 1000); when on, they
+# go here. Mount a volume so they survive redeploys.
+ENV I2BS_ARCHIVE_DIR=/data/uploads
 
 EXPOSE 32689
 

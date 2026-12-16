@@ -8,7 +8,8 @@ from i2bs import web
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(web, "WORK_DIR", tmp_path)
+    monkeypatch.setattr(web, "WORK_DIR", tmp_path / "work")
+    (tmp_path / "work").mkdir()
     web._sessions.clear()
     web.app.config["TESTING"] = False  # exercise the real error handlers
     return web.app.test_client()
@@ -48,9 +49,72 @@ def test_upload_too_large_is_json(client):
     try:
         res = client.post("/api/upload", data={"image": (io.BytesIO(b"0" * 4096), "x.png")})
     finally:
-        web.app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+        web.app.config["MAX_CONTENT_LENGTH"] = web.MAX_UPLOAD_BYTES
     assert res.status_code == 413
-    assert res.get_json()["error"]
+    assert "10 MB" in res.get_json()["error"]
+
+
+def test_upload_limit_is_10mb():
+    assert web.app.config["MAX_CONTENT_LENGTH"] == web.MAX_UPLOAD_BYTES == 10 * 1024 * 1024
+
+
+@pytest.fixture()
+def archiving(monkeypatch):
+    monkeypatch.setattr(web, "KEEP_UPLOADS", 1000)
+
+
+def test_uploads_are_not_saved_by_default(client, tmp_path):
+    assert web.KEEP_UPLOADS == 0
+    _upload(client)
+    assert not (tmp_path / "archive").exists()
+
+
+def test_uploads_are_archived_byte_for_byte(client, tmp_path, archiving):
+    exif = Image.Exif()
+    exif[0x010F] = "Camera Maker"  # Make
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), (30, 30, 200)).save(buf, format="JPEG", exif=exif.tobytes())
+    sent = buf.getvalue()
+    assert client.post("/api/upload", data={"image": (io.BytesIO(sent), "Holiday Photo.JPG")}).status_code == 200
+    [saved] = (tmp_path / "archive").iterdir()
+    assert saved.read_bytes() == sent
+    assert saved.name.endswith("_Holiday_Photo.jpg")
+    assert Image.open(saved).getexif()[0x010F] == "Camera Maker"
+
+
+def test_archive_keeps_only_the_newest(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "KEEP_UPLOADS", 3)
+    sent = []
+    for i in range(5):
+        data = _png(10 + i, 10).getvalue()
+        sent.append(data)
+        assert client.post("/api/upload", data={"image": (io.BytesIO(data), f"p{i}.png")}).status_code == 200
+    saved = sorted((tmp_path / "archive").iterdir())
+    assert [p.read_bytes() for p in saved] == sent[2:]
+
+
+def test_archive_skips_rejected_uploads(client, tmp_path, archiving):
+    client.post("/api/upload", data={"image": (io.BytesIO(b"not an image"), "x.png")})
+    assert not (tmp_path / "archive").exists()
+
+
+def test_archive_survives_the_session_sweep(client, tmp_path, monkeypatch, archiving):
+    _upload(client)
+    monkeypatch.setattr(web, "SESSION_TTL_SECONDS", -1)  # everything counts as stale
+    _upload(client)
+    assert len(list((tmp_path / "archive").iterdir())) == 2
+
+
+def test_archive_converts_heic_to_jpeg(client, tmp_path, archiving):
+    pytest.importorskip("pillow_heif")
+    exif = Image.Exif()
+    exif[0x010F] = "Phone"
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), (200, 30, 30)).save(buf, format="HEIF", exif=exif.tobytes())
+    assert client.post("/api/upload", data={"image": (io.BytesIO(buf.getvalue()), "IMG_0001.HEIC")}).status_code == 200
+    [saved] = (tmp_path / "archive").iterdir()
+    assert saved.name.endswith("_IMG_0001.jpg")
+    assert Image.open(saved).format == "JPEG" and Image.open(saved).getexif()[0x010F] == "Phone"
 
 
 def test_upload_heic(client):
