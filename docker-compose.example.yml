@@ -17,7 +17,13 @@ services:
        # X-Forwarded-For behind another reverse proxy. Safe only because the port
        # above is bound to localhost, so requests can't skip the proxy and fake it.
        I2BS_CLIENT_IP_HEADER: "CF-Connecting-IP"
-       # I2BS_BUSY_SLOTS: "4"            # CPU-heavy jobs at once, for everyone together
+       # Jobs at once and threads per job, sized to `cpus:` below. Keep jobs x threads at
+       # about the CPU count: busy threads beyond the limit are throttled, so jobs slow down.
+       # Load-tested with cpus: 4 (6 visitors at once): 3 x 2 was 2.4x faster than
+       # the defaults (4 jobs, each with a thread per CPU), and as fast for a lone visitor.
+       I2BS_BUSY_SLOTS: "3"            # CPU-heavy jobs at once, for everyone together
+       I2BS_THREADS: "2"               # threads per job, in the C extension
+       OPENBLAS_NUM_THREADS: "2"       # threads per job, in numpy's BLAS
        # I2BS_SESSION_MEMORY_MB: "1024"  # memory for uploaded images between requests
        # Activity log (docker compose logs): visitors appear as a hash of their address.
        # I2BS_LOG_KEY: "some-secret"  # keep those hashes the same across restarts
@@ -32,7 +38,7 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 4g
-    cpus: 4
+    cpus: 4  # change the three settings above with it
     pids_limit: 256
     restart: unless-stopped
     # Rotate the container's logs (the activity log writes a line per preview).
