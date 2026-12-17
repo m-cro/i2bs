@@ -2,6 +2,8 @@
 #include <Python.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,11 +17,40 @@ static int get_buf(PyObject *obj, Py_buffer *view, int writable) {
     return 0;
 }
 
+/* How many threads this process should use: the CPUs it may run on (affinity mask),
+ * further capped by a cgroup v2 CPU quota (Docker's --cpus / compose `cpus:`). With more
+ * busy threads than the quota allows, they are throttled: under `cpus: 2`, 8 threads made
+ * shape-matched previews ~7x slower than 2 threads. I2BS_THREADS overrides it. */
+static int g_cpu_budget = 0;
+
+static int cpu_budget(void) {
+    if (g_cpu_budget > 0) return g_cpu_budget;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef CPU_COUNT
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) n = CPU_COUNT(&set);
+#endif
+    FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+    if (f) {
+        char quota[32] = {0};
+        long period = 0;
+        if (fscanf(f, "%31s %ld", quota, &period) == 2 && strcmp(quota, "max") != 0 && period > 0) {
+            long cap = (atol(quota) + period - 1) / period;  /* round up: 1.5 CPUs -> 2 */
+            if (cap >= 1 && cap < n) n = cap;
+        }
+        fclose(f);
+    }
+    const char *env = getenv("I2BS_THREADS");
+    if (env && atoi(env) > 0) n = atoi(env);
+    if (n < 1) n = 1;
+    g_cpu_budget = (int)n;
+    return g_cpu_budget;
+}
+
 static int num_workers(Py_ssize_t work_items, Py_ssize_t min_per_thread) {
     if (work_items < min_per_thread * 2) return 1;
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus < 1) cpus = 1;
-    int max_t = (int)(cpus > 8 ? 8 : cpus);
+    long cpus = cpu_budget();
+    int max_t = (int)(cpus > 8 ? 8 : cpus);  /* the kernels' per-thread arrays hold 8 */
     int n = (int)(work_items / min_per_thread);
     return n < max_t ? n : max_t;
 }

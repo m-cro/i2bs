@@ -338,7 +338,7 @@ def _security_headers(response: Response) -> Response:
 _INLINE_STYLE = re.compile(r"(<style>)(.*?)(</style>)", re.S)
 _INLINE_SCRIPT = re.compile(r"(<script>)(.*?)(</script>)", re.S)
 _minified: dict[str, str] = {}
-_cache_lock = threading.Lock()
+_cache_lock = threading.RLock()  # re-entrant: _pattern_alpha() calls get_textures() while holding it
 
 
 def _minify_page(html: str) -> str:
