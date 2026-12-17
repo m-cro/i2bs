@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 (2026-12-17)
 
 - Fix: the web server could hang for good on the first Pattern Mode (Closest Average) request after a restart. The texture cache's lock was taken twice by the same thread; it is now re-entrant.
 - Much faster in a container with a CPU limit (`cpus:` in compose): numpy's BLAS and the C extension now start only as many threads as the process may use, its CPU affinity capped by the cgroup CPU quota. Both started a thread per host CPU (the extension up to 8), and under the quota they were throttled. With `cpus: 2` on a 12-thread machine, shape-matched previews and generating are 5–10x faster, and a 6-layer Pattern Mode preview 2.4x. Set `OPENBLAS_NUM_THREADS` (BLAS) or `I2BS_THREADS` (the extension) to choose for yourself.
