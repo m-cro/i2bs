@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-17)
 
 - Auto-align now also slides the banner grid by up to half a banner, to wherever the image's edges line up best with the banners. Text and logos were at the mercy of where the grid happened to fall: the same design, placed a few pixels differently, could get a clean letter or a smeared one (a stroke split across two banners). It tries offsets of -1/2, -1/4, 0 and +1/4 of a banner on each axis and keeps the one whose sharpest edges match best (in Shape-Matched mode by matching them, in the flat modes by how much detail falls inside banners). This adds about 0.2-0.4 s to a 128-block preview, once: the offset is reused while only the wood, layers or other settings that don't move the grid change.
 - The banner preview zooms. Ctrl/⌘ + scroll or a trackpad pinch over it zooms the preview instead of the page, and so does a two-finger pinch on a touch screen; drag to move around. There are also zoom buttons, a full-screen view, double-click to zoom in or back out, and the + - 0 keys. Changing a setting keeps the zoom and the spot in view. Zooming the whole page used to make the preview smaller, as the side panels grew around it.
