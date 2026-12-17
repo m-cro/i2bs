@@ -305,7 +305,7 @@
   .preview-empty .dz-sub { font-size: 0.8rem; color: var(--muted); }
   .preview-empty input { display: none; }
 
-  .compare { display: grid; gap: 1rem; }
+  .compare { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
   .file-meta { display: flex; gap: 0.45em; min-width: 0; }
   .file-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 26ch; }
   .panel-title button.secondary { font-family: var(--font-ui); letter-spacing: 0; font-weight: 600; }
@@ -366,8 +366,27 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   /* Big loading circle over the banner preview while the server works on it */
-  .preview-wrap { position: relative; }
+  .preview-frame { position: relative; }
   .preview-wrap.loading { min-height: 140px; }
+  /* Zoomable preview: the wrap scrolls, the image is sized by script (see the viewer script) */
+  .preview-wrap { overflow: auto; position: relative; touch-action: pan-y; outline-offset: -2px; }
+  .preview-wrap img { max-width: none; image-rendering: auto; }
+  .preview-wrap.sharp img { image-rendering: pixelated; }
+  .preview-wrap.zoomed { touch-action: none; cursor: grab; overscroll-behavior: contain; }
+  .preview-wrap.zoomed.panning { cursor: grabbing; }
+  .zoom-bar { display: flex; align-items: center; gap: 0.25rem; }
+  .zoom-bar button {
+    font: inherit; font-size: 0.72rem; line-height: 1; min-width: 24px; height: 22px; padding: 0 0.4rem; cursor: pointer;
+    color: var(--text); background: var(--slot); border: 1px solid var(--border);
+  }
+  .zoom-bar button:hover:not(:disabled) { border-color: var(--copper); color: var(--copper-bright); }
+  .zoom-bar button:disabled { opacity: 0.4; cursor: default; }
+  .zoom-bar output { min-width: 3.6em; text-align: center; color: var(--muted); }
+  .zoom-bar svg { display: block; }
+  #previewViewer:fullscreen { background: var(--page-color); padding: 1rem; display: flex; flex-direction: column; }
+  #previewViewer:fullscreen .preview-frame { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #previewViewer:fullscreen .preview-wrap { flex: 1; min-height: 0; display: flex; }
+  #previewViewer:fullscreen .preview-wrap img { flex: none; margin: auto; }  /* centred, yet all reachable when zoomed */
   .preview-loading {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     pointer-events: none; background: color-mix(in srgb, var(--well) 35%, transparent);
@@ -504,9 +523,17 @@
             <div class="compare-label"><span class="file-meta"><span class="file-name" id="fileName"></span><span>&middot;</span><span id="fileDims"></span><span>&middot;</span><span>Drag to Crop</span></span><button type="button" class="chip hidden" id="cropReset">Reset crop</button></div>
             <div class="img-wrap original"><div style="position:relative; display:inline-block; line-height:0;"><img id="originalImg" alt="Original image"><div id="cropWindow" class="hidden" title="Drag to move, drag the handles to resize, double-click to reset"><i data-h="nw"></i><i data-h="n"></i><i data-h="ne"></i><i data-h="e"></i><i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i></div></div></div>
           </div>
-          <div>
-            <div class="compare-label"><span id="previewLabel">Matched</span></div>
-            <div class="img-wrap preview-wrap" id="previewWrap"><img id="previewImg" alt="Matched banner preview"><div id="previewLoading" class="preview-loading hidden" role="status" aria-label="Loading"><span class="spinner"></span></div></div>
+          <div id="previewViewer">
+            <div class="compare-label"><span id="previewLabel">Matched</span>
+              <span class="zoom-bar" role="group" aria-label="Preview zoom">
+                <button type="button" id="zoomOut" title="Zoom out (−)" aria-label="Zoom out">&minus;</button>
+                <output id="zoomLevel" aria-live="polite">1×</output>
+                <button type="button" id="zoomIn" title="Zoom in (+, or Ctrl/⌘ + scroll, or pinch)" aria-label="Zoom in">+</button>
+                <button type="button" id="zoomFit" title="Fit the whole build (0)">Fit</button>
+                <button type="button" id="zoomFull" title="Full screen" aria-label="Full screen"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 4.5V1h3.5M7.5 1H11v3.5M11 7.5V11H7.5M4.5 11H1V7.5"/></svg></button>
+              </span>
+            </div>
+            <div class="preview-frame"><div class="img-wrap preview-wrap" id="previewWrap" tabindex="0" aria-label="Banner preview: Ctrl or ⌘ + scroll, or pinch, to zoom; drag to move"><img id="previewImg" alt="Matched banner preview" draggable="false"></div><div id="previewLoading" class="preview-loading hidden" role="status" aria-label="Loading"><span class="spinner"></span></div></div>
           </div>
         </div>
 
@@ -905,7 +932,7 @@ async function uploadFile(file) {
   $('originalImg').decode().then(() => {
     if (mySeq === uploadSeq && !$('fileDims').textContent) $('fileDims').textContent = `${$('originalImg').naturalWidth} × ${$('originalImg').naturalHeight}`;
   }, () => {});  // HEIC and TIFF: most browsers can't show them until they're converted
-  $('previewImg').removeAttribute('src');
+  $('previewImg').removeAttribute('src'); viewer.reset();
   ['statBlocks', 'statBanners', 'statPalette'].forEach(id => { $(id).textContent = '–'; });
   show($('previewPlaceholder'), false); show($('previewContent'), true); show($('changeImageBtn'), true);
   showPreviewBusy(true);
@@ -1093,6 +1120,173 @@ function setCropRect(r) { state.cropRect = r; drawCropWindow(); schedulePreview(
   $('cropReset').addEventListener('click', () => setCropRect(null));
   img.addEventListener('load', () => drawCropWindow());
   window.addEventListener('resize', () => drawCropWindow());
+})();
+
+// ---- preview zoom ----
+// The preview comes at full size (48 px per block). "Fit" shows the whole build in the
+// panel; zooming enlarges it inside the panel, which scrolls, so the page layout never
+// changes. Ctrl/⌘ + wheel and trackpad pinch over the preview zoom it instead of the
+// page, two-finger pinch does on touch screens, and dragging moves it around.
+const viewer = (function () {
+  const wrap = $('previewWrap'), img = $('previewImg'), box = $('previewViewer');
+  const v = { zoom: 1, fit: 1, w: 0, h: 0 };
+  const MAX_FIT_UPSCALE = 4;   // small builds are enlarged to fill the panel, up to this
+  const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+  const pad = () => {
+    const cs = getComputedStyle(wrap);
+    return { x: parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight), y: parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom),
+             bx: parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth), by: parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth) };
+  };
+  const full = () => document.fullscreenElement === box;
+  // Up to 8 screen pixels per preview pixel: a banner then fills most of the panel.
+  const maxZoom = () => Math.max(2, 8 / v.fit);
+
+  function computeFit() {
+    const p = pad();
+    const availW = wrap.clientWidth - p.x;
+    const availH = full() ? wrap.clientHeight - p.y : Math.max(240, window.innerHeight * 0.72);
+    v.fit = Math.min(availW / v.w, availH / v.h, MAX_FIT_UPSCALE);
+    if (!(v.fit > 0)) v.fit = 1;
+  }
+  // Size the image for the current zoom; the wrap keeps the height of the fitted image.
+  function layout() {
+    if (!v.w) return;
+    const p = pad();
+    wrap.style.height = full() ? '' : Math.ceil(Math.floor(v.h * v.fit) + p.y + p.by) + 'px';
+    const s = v.fit * v.zoom;
+    img.style.width = Math.floor(v.w * s) + 'px'; img.style.height = Math.floor(v.h * s) + 'px';
+    wrap.classList.toggle('sharp', s >= 1);
+    wrap.classList.toggle('zoomed', v.zoom > 1.001);
+    $('zoomLevel').textContent = v.zoom > 1.001 ? (v.zoom < 10 ? v.zoom.toFixed(1) : Math.round(v.zoom)) + '×' : '1×';
+    $('zoomOut').disabled = $('zoomFit').disabled = v.zoom <= 1.001;
+    $('zoomIn').disabled = v.zoom >= maxZoom() - 0.001;
+  }
+  // The point of the image (as fractions) under wrap position (cx, cy), and back.
+  function imagePoint(cx, cy) {
+    const s = v.fit * v.zoom;
+    return [(wrap.scrollLeft + cx - img.offsetLeft) / (v.w * s), (wrap.scrollTop + cy - img.offsetTop) / (v.h * s)];
+  }
+  function showPoint(pt, cx, cy) {
+    const s = v.fit * v.zoom;
+    wrap.scrollLeft = pt[0] * v.w * s + img.offsetLeft - cx;
+    wrap.scrollTop = pt[1] * v.h * s + img.offsetTop - cy;
+  }
+  const centre = () => [wrap.clientWidth / 2, wrap.clientHeight / 2];
+  // Zoom to `z`, keeping the image point under (cx, cy) (wrap coordinates) where it is.
+  function zoomTo(z, cx, cy) {
+    if (!v.w) return;
+    if (cx === undefined) [cx, cy] = centre();
+    const pt = imagePoint(cx, cy);
+    v.zoom = clamp(z, 1, maxZoom());
+    layout();
+    showPoint(pt, cx, cy);
+  }
+  // Re-fit after the panel or the image changes size, keeping the same spot in view.
+  function refit(w, h) {
+    const [cx, cy] = centre();
+    const pt = v.w ? imagePoint(cx, cy) : [0.5, 0.5];
+    if (w) { v.w = w; v.h = h; }
+    if (!v.w) return;
+    wrap.style.height = ''; img.style.width = img.style.height = '0px';  // measure the panel without scrollbars
+    computeFit();
+    v.zoom = clamp(v.zoom, 1, maxZoom());
+    layout();
+    showPoint(pt, ...centre());
+  }
+  const local = (e) => { const r = wrap.getBoundingClientRect(); return [e.clientX - r.left - wrap.clientLeft, e.clientY - r.top - wrap.clientTop]; };
+
+  img.addEventListener('load', () => { if (img.naturalWidth) refit(img.naturalWidth, img.naturalHeight); });
+  window.addEventListener('resize', () => refit());  // the fit height follows the window's
+  let lastWidth = 0;  // the panel can change width without the window doing so (layout, page scrollbar)
+  new ResizeObserver(() => { if (box.clientWidth !== lastWidth) { lastWidth = box.clientWidth; refit(); } }).observe(box);
+  document.addEventListener('fullscreenchange', () => {
+    $('zoomFull').innerHTML = full() ? '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 1v3H1M8 1v3h3M11 8H8v3M1 8h3v3"/></svg>' : '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 4.5V1h3.5M7.5 1H11v3.5M11 7.5V11H7.5M4.5 11H1V7.5"/></svg>';
+    $('zoomFull').title = $('zoomFull').ariaLabel = full() ? 'Leave full screen' : 'Full screen';
+    refit();
+  });
+
+  // Ctrl/⌘ + wheel; trackpad pinch arrives the same way in Chrome, Edge and Firefox.
+  wrap.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !v.w) return;
+    e.preventDefault();
+    const dy = clamp(e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1), -50, 50);  // a mouse notch: x1.28
+    zoomTo(v.zoom * Math.exp(-dy * 0.005), ...local(e));
+  }, { passive: false });
+  // Safari's trackpad pinch
+  let gestureStart = null;
+  wrap.addEventListener('gesturestart', (e) => { e.preventDefault(); gestureStart = v.zoom; });
+  wrap.addEventListener('gesturechange', (e) => { e.preventDefault(); if (gestureStart) zoomTo(gestureStart * e.scale, ...local(e)); });
+  wrap.addEventListener('gestureend', (e) => { e.preventDefault(); gestureStart = null; });
+
+  // Drag to move (any pointer, once zoomed); two fingers pinch.
+  const pointers = new Map();
+  let pan = null, pinch = null;
+  const pinchState = () => {
+    const [a, b] = [...pointers.values()];
+    return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] };
+  };
+  wrap.addEventListener('pointerdown', (e) => {
+    if (!v.w || (e.pointerType === 'mouse' && (e.button !== 0 || v.zoom <= 1.001))) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      const st = pinchState();
+      pinch = { zoom: v.zoom, dist: st.dist }; pan = null;
+    } else if (pointers.size === 1 && v.zoom > 1.001) {
+      pan = { x: e.clientX, y: e.clientY, left: wrap.scrollLeft, top: wrap.scrollTop };
+      wrap.classList.add('panning');
+    } else return;  // one finger at fit: leave it to the page (it may scroll), but watch for a second
+    wrap.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  wrap.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && pointers.size === 2) {
+      const st = pinchState(), r = wrap.getBoundingClientRect();
+      zoomTo(pinch.zoom * st.dist / pinch.dist, st.mid[0] - r.left - wrap.clientLeft, st.mid[1] - r.top - wrap.clientTop);
+    } else if (pan) {
+      wrap.scrollLeft = pan.left - (e.clientX - pan.x);
+      wrap.scrollTop = pan.top - (e.clientY - pan.y);
+    }
+  });
+  const release = (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinch = null;
+    if (!pointers.size) { pan = null; wrap.classList.remove('panning'); }
+  };
+  wrap.addEventListener('pointerup', release);
+  wrap.addEventListener('pointercancel', release);
+  // Double-click: in close enough to see each banner's pattern, or back to fit.
+  wrap.addEventListener('dblclick', (e) => {
+    if (!v.w) return;
+    zoomTo(v.zoom > 1.001 ? 1 : Math.max(2.5, 1.5 / v.fit), ...local(e));
+  });
+  wrap.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === '+' || e.key === '=') zoomTo(v.zoom * 1.5);
+    else if (e.key === '-' || e.key === '_') zoomTo(v.zoom / 1.5);
+    else if (e.key === '0') zoomTo(1);
+    else return;
+    e.preventDefault();
+  });
+  $('zoomIn').addEventListener('click', () => zoomTo(v.zoom * 1.5));
+  $('zoomOut').addEventListener('click', () => zoomTo(v.zoom / 1.5));
+  $('zoomFit').addEventListener('click', () => zoomTo(1));
+  if (!document.fullscreenEnabled) $('zoomFull').classList.add('hidden');
+  $('zoomFull').addEventListener('click', () => {
+    if (full()) document.exitFullscreen(); else box.requestFullscreen().catch(() => {});
+  });
+
+  return {
+    // A new image (a new upload, not a settings change): start again at fit.
+    reset() {
+      v.zoom = 1; v.w = v.h = 0; pointers.clear(); pan = pinch = null;
+      wrap.style.height = ''; img.style.width = img.style.height = '';
+      wrap.classList.remove('zoomed', 'sharp', 'panning');
+      $('zoomLevel').textContent = '1×';
+      ['zoomOut', 'zoomIn', 'zoomFit'].forEach(id => { $(id).disabled = true; });
+    },
+  };
 })();
 
 // ---- setting listeners ----

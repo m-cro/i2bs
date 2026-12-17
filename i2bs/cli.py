@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--edge-priority", type=float, default=0, metavar="0-100", help="0: area-average resampling (BOX), most accurate average color per banner (default). 100: point-sampling (NEAREST), keeps sharp edges/text crisp at the cost of color accuracy. In-between values cross-fade the two")
     parser.add_argument("--layers", type=int, default=1, metavar="1-6", help="Shape and color modes: up to this many pattern layers per banner (default: 1). Extra layers are stacked only where they bring a banner closer to the image (its edges in shape mode, its average color in color mode); each costs another dye and loom step")
     parser.add_argument("--auto-crop", action="store_true", help="Trim thin frames/padding from the image")
-    parser.add_argument("--auto-align", action="store_true", help="Crop the image to a whole number of source pixels per banner, avoiding edge artifacts from slight resolution mismatches")
+    parser.add_argument("--auto-align", action="store_true", help="Line the banner grid up with the image: crop it to a whole number of source pixels per banner, and slide the grid up to half a banner to where edges (text especially) fall between banners")
     parser.add_argument("--assets", type=str, default=None, metavar="JAR", help="Path to a Minecraft client jar (needed for shape and color modes); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--preview", action="store_true", help="Also save a .preview.png of the finished wall, shelves and all (real banner and wood textures when a client jar is available, flat colors otherwise)")
     args = parser.parse_args(argv)

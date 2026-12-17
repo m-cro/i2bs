@@ -88,7 +88,10 @@ _archive_lock = threading.Lock()
 MAX_HEIGHT_BLOCKS = 160
 DEFAULT_LAYERS = 1  # pattern layers per banner, shape and color modes (up to MAX_LAYERS)
 MAX_WIDTH_BLOCKS = 300
-PREVIEW_MAX_SIDE = 3000  # px; bigger builds get a scaled-down live preview
+# The live preview is sent at full size (48 px per block, so banners stay sharp when it's
+# zoomed into) up to this many pixels (4096 x 4096, which phones still decode); bigger
+# builds get a scaled-down preview.
+PREVIEW_MAX_PIXELS = 4096 * 4096
 SESSION_TTL_SECONDS = 2 * 60 * 60  # stale uploads and generated files get swept on the next upload
 MAX_IMAGE_PIXELS = 100_000_000  # refuse decompression-bomb images before decoding them
 TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -740,7 +743,8 @@ def _nearest_wood(avg_rgb) -> str:
 
 def _png_data_url(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=1)
+    # Level 6, not 1: a full-size wall repeats a lot, and compresses to well under half.
+    img.save(buf, format="PNG", compress_level=6)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -857,7 +861,7 @@ def api_preview():
         with _phase("render"):
             _attach_real_banner_tiles(grid)
             woods_used = _woods_used(grid, settings)
-            preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_side=PREVIEW_MAX_SIDE)
+            preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_pixels=PREVIEW_MAX_PIXELS)
         with _phase("encode"):
             preview_url = _png_data_url(preview_img)
     _note(blocks=f"{grid.block_cols}x{grid.block_rows}")

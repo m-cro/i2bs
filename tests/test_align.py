@@ -1,0 +1,60 @@
+"""Auto-align's grid offset: the banner grid slides a fraction of a banner to where the
+image's edges line up with it."""
+
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+
+from i2bs import image_map
+from i2bs.image_map import _grid_phase, _shift_image, image_to_slot_grid
+from i2bs.palette import PATCH_H, PATCH_W, build_all_palette
+
+
+def _edge_image(edge_y=50, w=60, h=80):
+    """White above `edge_y`, black below: with 4 banner rows of 20 px the edge sits
+    halfway down the third row."""
+    arr = np.zeros((h, w, 3), np.uint8)
+    arr[:edge_y] = 255
+    return Image.fromarray(arr)
+
+
+def test_shift_repeats_the_edge():
+    arr = np.arange(4 * 5 * 3, dtype=np.uint8).reshape(4, 5, 3)
+    out = np.asarray(_shift_image(Image.fromarray(arr), 2, -1))
+    assert out.shape == arr.shape
+    assert (out[1:, :3] == arr[:3, 2:]).all()   # moved left 2, down 1
+    assert (out[0, :3] == arr[0, 2:]).all()     # the top row repeats
+    assert (out[1:, 3:] == arr[:3, 4:5]).all()  # the right column repeats
+
+
+def test_flat_grid_moves_an_edge_onto_a_row_boundary():
+    img = _edge_image()
+    palette = build_all_palette()
+    plain = image_to_slot_grid(img, 4, palette, blocks_wide=2, auto_align=False)
+    aligned = image_to_slot_grid(img, 4, palette, blocks_wide=2, auto_align=True)
+    assert aligned.mean_error < plain.mean_error / 2
+    rows = [{e.rgb for e in row} for row in aligned.entries]
+    assert all(len(r) == 1 for r in rows)       # every row one color: no banner straddles the edge
+    assert rows[0] == rows[1] == rows[2] != rows[3]
+    assert aligned.crop_box is not None and aligned.crop_box[3] < 1  # the window moved up the image
+
+
+def test_no_edges_no_shift():
+    img = Image.new("RGB", (60, 40), (120, 80, 200))
+    grid = image_to_slot_grid(img, 2, build_all_palette(), blocks_wide=2, auto_align=True)
+    assert grid.crop_box is None
+
+
+def test_shape_bank_offset_puts_the_edge_between_banners():
+    flat = lambda v: np.full(PATCH_H * PATCH_W * 3, v, np.float32)
+    bank = SimpleNamespace(patches=np.stack([flat(0), flat(255)]), entries=[None, None])
+    ox, oy = _grid_phase(_edge_image(), 6, 4, 0.0, bank)
+    assert (ox, oy) == (0, -10)  # half a banner down: the edge lands on a row boundary
+
+
+def test_offset_is_cached(monkeypatch):
+    img = _edge_image(edge_y=45)
+    first = _grid_phase(img, 6, 4, 0.0, None)
+    monkeypatch.setattr(image_map, "_best_phase", lambda *a: (_ for _ in ()).throw(AssertionError("not cached")))
+    assert _grid_phase(img.copy(), 6, 4, 0.0, None) == first

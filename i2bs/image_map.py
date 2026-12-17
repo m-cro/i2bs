@@ -12,6 +12,9 @@ to match the source image's aspect ratio.
 
 from __future__ import annotations
 
+import hashlib
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
@@ -157,6 +160,195 @@ def _auto_crop(
     if box != (0, 0, w, h):
         image = image.crop(box)
     return image, box, slack
+
+
+# Auto-align also slides the banner grid by a fraction of a banner, to wherever the
+# image's edges line up best with the banners (text especially: half a banner up or
+# down decides whether a letter's stroke lands on a pattern edge or smears across a
+# banner). Offsets tried per axis: -1/2, -1/4, 0 and +1/4 of a banner.
+_PHASE_FRACTIONS = (-0.5, -0.25, 0.0, 0.25)
+_PHASE_MIN_CELL = 2.0     # px: banners narrower than this in the source can't be shifted within
+_PHASE_SAMPLE = 400       # shape mode scores each offset on this many banners with the sharpest edges, and their neighbors
+_PHASE_SHORTLIST = 24     # ...matching each against a shortlist (see _shape_phase_score)
+_PHASE_EDGE_MIN = 60.0    # a sharp edge: neighboring pixels at least this far apart (summed over R, G, B)
+_PHASE_MIN_GAIN = 0.002   # move off the unshifted grid only for at least this share less error
+
+
+def _shift_image(image: Image.Image, ox: int, oy: int) -> Image.Image:
+    """`image` moved left by `ox` and up by `oy` pixels (either may be negative), same
+    size; what slides in from beyond the edge repeats the edge pixels."""
+    if not ox and not oy:
+        return image
+    arr = np.asarray(image)
+    p = max(abs(ox), abs(oy))
+    pad = np.pad(arr, ((p, p), (p, p), (0, 0)), mode="edge")
+    h, w = arr.shape[:2]
+    return Image.fromarray(np.ascontiguousarray(pad[p + oy:p + oy + h, p + ox:p + ox + w]))
+
+
+def _phase_offsets(size: int, cells: int) -> list[int]:
+    """Pixel offsets to try along an axis of `size` px split into `cells` banners."""
+    cell = size / cells
+    if cell < _PHASE_MIN_CELL:
+        return [0]
+    return sorted({round(f * cell) for f in _PHASE_FRACTIONS})
+
+
+def _grid_patches(image: Image.Image, cols: int, rows: int, edge_amount: float, slots: np.ndarray | None = None):
+    """(n, PATCH_H*PATCH_W*3) float32 patches of the image resampled onto the slot grid,
+    the way _shape_grid sees them; only `slots` (flat slot indices) when given."""
+    size = (cols * PATCH_W, rows * PATCH_H)
+    edge_amount = max(0.0, min(1.0, edge_amount))
+
+    def gather(filt):
+        a = np.asarray(image.resize(size, filt)).reshape(rows, PATCH_H, cols, PATCH_W, 3)
+        a = a.transpose(0, 2, 1, 3, 4).reshape(rows * cols, -1)
+        return (a if slots is None else a[slots]).astype(np.float32)
+
+    out = gather(_COLOR_FILTER) if edge_amount < 1 else 0
+    if edge_amount > 0:
+        out = out * (1 - edge_amount) + gather(_EDGE_FILTER) * edge_amount
+    return out
+
+
+def _edge_slots(image: Image.Image, cols: int, rows: int, edge_amount: float) -> np.ndarray:
+    """Flat indices of the banners with the sharpest edges (at most _PHASE_SAMPLE), plus
+    their neighbors (an edge can slide into a neighbor when the grid moves).
+
+    Sharpest, not just busiest: a misplaced grid shows on hard edges -- text, logos,
+    outlines -- while a photo's soft texture looks much the same at any offset, and
+    scoring on it only adds noise to the choice."""
+    strength = np.zeros(rows * cols, dtype=np.float32)
+    band = max(1, 4096 // max(1, cols))  # rows at a time, so huge builds stay small in memory
+    for r0 in range(0, rows, band):
+        r1 = min(rows, r0 + band)
+        sub = image.crop((0, round(r0 * image.height / rows), image.width, round(r1 * image.height / rows)))
+        p = _grid_patches(sub, cols, r1 - r0, edge_amount).reshape(-1, PATCH_H, PATCH_W, 3)
+        dx = np.abs(np.diff(p, axis=2)).sum(axis=3).max(axis=(1, 2))
+        dy = np.abs(np.diff(p, axis=1)).sum(axis=3).max(axis=(1, 2))
+        strength[r0 * cols:r1 * cols] = np.maximum(dx, dy)
+    sharp = np.flatnonzero(strength > _PHASE_EDGE_MIN)
+    if len(sharp) > _PHASE_SAMPLE:  # strongest first; a stable sort keeps the choice deterministic
+        sharp = sharp[np.argsort(-strength[sharp], kind="stable")[:_PHASE_SAMPLE]]
+    grid = np.zeros((rows, cols), dtype=bool)
+    grid.reshape(-1)[sharp] = True
+    grown = grid.copy()
+    grown[1:] |= grid[:-1]
+    grown[:-1] |= grid[1:]
+    grown[:, 1:] |= grown[:, :-1].copy()
+    grown[:, :-1] |= grown[:, 1:].copy()
+    return np.flatnonzero(grown)
+
+
+def _best_phase(image: Image.Image, cols: int, rows: int, score) -> tuple[int, int]:
+    """The (ox, oy) pixel shift, among _phase_offsets on each axis, with the lowest
+    `score(shifted image)`: rows first, then columns at the best row offset."""
+    xs, ys = _phase_offsets(image.width, cols), _phase_offsets(image.height, rows)
+    if xs == [0] and ys == [0]:
+        return 0, 0
+    base = score(image)
+    if base <= 0:
+        return 0, 0
+    best, best_score = (0, 0), base
+    for oy in ys:
+        if oy:
+            s = score(_shift_image(image, 0, oy))
+            if s < best_score:
+                best, best_score = (0, oy), s
+    oy = best[1]
+    for ox in xs:
+        if ox:
+            s = score(_shift_image(image, ox, oy))
+            if s < best_score:
+                best, best_score = (ox, oy), s
+    # Not worth moving for a gain this small (and an image without edges stays put).
+    return best if best_score < base * (1 - _PHASE_MIN_GAIN) else (0, 0)
+
+
+def _shape_phase_score(bank: ShapeBank, cols: int, rows: int, edge_amount: float, slots: np.ndarray, image: Image.Image):
+    """Shape mode's offset score: the summed squared error of each sampled banner's best match.
+
+    Matching against the whole bank for every offset would cost as much as the build
+    itself, so the unshifted image picks a shortlist first: the _PHASE_SHORTLIST best
+    banners for each sampled slot, pooled. A shift under one banner changes which of
+    these fits best, but rarely brings in a banner from outside them."""
+    cand = bank.patches
+    src0 = _grid_patches(image, cols, rows, edge_amount, slots)
+    k = min(_PHASE_SHORTLIST, len(cand))
+    cand_sq_all = np.einsum("nd,nd->n", cand, cand)
+    pool = []
+    for lo in range(0, len(src0), 512):
+        d = cand_sq_all[None, :] - 2.0 * (src0[lo:lo + 512] @ cand.T)
+        pool.append(np.argpartition(d, k - 1, axis=1)[:, :k].reshape(-1))
+    keep = np.unique(np.concatenate(pool))
+    cand = np.ascontiguousarray(cand[keep])
+    cand_sq = cand_sq_all[keep]
+    cand_T = np.ascontiguousarray(cand.T)
+
+    def score(img: Image.Image) -> float:
+        src = src0 if img is image else _grid_patches(img, cols, rows, edge_amount, slots)
+        total = 0.0
+        for lo in range(0, len(src), 512):
+            s = src[lo:lo + 512]
+            d = cand_sq[None, :] - 2.0 * (s @ cand_T)
+            total += float(d.min(axis=1).sum() + np.einsum("nd,nd->n", s, s).sum())
+        return total
+    return score
+
+
+def _flat_phase_score(cols: int, rows: int, edge_amount: float):
+    """Flat modes' offset score: one color per banner can't show detail inside a banner,
+    so the less of the image's variation falls within banners (rather than between
+    them), the better. Summed squared distance of every pixel from its banner's mean,
+    on a 4 x 8 sampling of each banner (plenty to tell the offsets apart)."""
+    pw, ph = 4, 8
+    edge_amount = max(0.0, min(1.0, edge_amount))
+
+    def score(img: Image.Image) -> float:
+        total = 0.0
+        band = max(1, 16384 // max(1, cols))
+        for r0 in range(0, rows, band):
+            r1 = min(rows, r0 + band)
+            sub = img.crop((0, round(r0 * img.height / rows), img.width, round(r1 * img.height / rows)))
+            size = (cols * pw, (r1 - r0) * ph)
+            p = np.asarray(sub.resize(size, _COLOR_FILTER), dtype=np.float32)
+            if edge_amount:
+                p = p * (1 - edge_amount) + np.asarray(sub.resize(size, _EDGE_FILTER), dtype=np.float32) * edge_amount
+            p = p.reshape(r1 - r0, ph, cols, pw, 3)
+            total += float(((p - p.mean(axis=(1, 3), keepdims=True)) ** 2).sum())
+        return total
+    return score
+
+
+_phase_cache: OrderedDict[tuple, tuple[int, int]] = OrderedDict()
+_phase_cache_lock = threading.Lock()
+
+
+def _grid_phase(
+    image: Image.Image, cols: int, rows: int, edge_amount: float, shape_bank: ShapeBank | None,
+) -> tuple[int, int]:
+    """The (ox, oy) pixel shift that lines the slot grid up best with the image (see
+    _best_phase), cached: the web UI asks again for every preview, and settings like
+    the wood or pattern layers don't change it."""
+    key = (
+        hashlib.blake2b(np.ascontiguousarray(image).data, digest_size=16).digest(), image.size,
+        cols, rows, round(edge_amount, 4), None if shape_bank is None else (id(shape_bank.patches), len(shape_bank.entries)),
+    )
+    with _phase_cache_lock:
+        if key in _phase_cache:
+            _phase_cache.move_to_end(key)
+            return _phase_cache[key]
+    if shape_bank is not None:
+        slots = _edge_slots(image, cols, rows, edge_amount)
+        score = _shape_phase_score(shape_bank, cols, rows, edge_amount, slots, image) if len(slots) else None
+    else:
+        score = _flat_phase_score(cols, rows, edge_amount)
+    phase = _best_phase(image, cols, rows, score) if score else (0, 0)
+    with _phase_cache_lock:
+        _phase_cache[key] = phase
+        while len(_phase_cache) > 64:
+            _phase_cache.popitem(last=False)
+    return phase
 
 
 def _nearest_indices(
@@ -416,14 +608,20 @@ def image_to_slot_grid(
         )
         box = (origin[0] + inner[0], origin[1] + inner[1], origin[0] + inner[2], origin[1] + inner[3])
         crop_slack = (slack[0] / full_w, slack[1] / full_h)
+    if dyes is not None and shape_bank is not None:
+        shape_bank = restrict_bank(shape_bank, dyes)
+    if auto_align:
+        # Slide the grid a fraction of a banner to where the image's edges fit it best.
+        ox, oy = _grid_phase(rgb_image, slot_cols, block_rows, edge_amount, shape_bank)
+        if ox or oy:
+            rgb_image = _shift_image(rgb_image, ox, oy)
+            box = (max(0, box[0] + ox), max(0, box[1] + oy), min(full_w, box[2] + ox), min(full_h, box[3] + oy))
     crop_box = None
     if box != (0, 0, full_w, full_h):
         crop_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
 
     allowed = np.array([dyes is None or n in dyes for n in DYE_COLORS])
     if shape_bank is not None:
-        if dyes is not None:
-            shape_bank = restrict_bank(shape_bank, dyes)
         grid = _shape_grid(
             rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers, allowed,
         )
@@ -969,7 +1167,7 @@ def _pick_woods(
 
 def render_preview(
     grid: SlotGrid, *, wood: str = "oak", faces: dict[str, np.ndarray] | None = None,
-    max_side: int | None = None,
+    max_side: int | None = None, max_pixels: int | None = None,
 ) -> Image.Image:
     """Preview of the finished wall: shelf blocks (BLOCK_PX square each) with
     their three banners hanging in them, laid out the way they look in game.
@@ -978,7 +1176,7 @@ def render_preview(
     `faces` maps wood name -> (16, 16, 3) front face (see shelf_face); woods
     missing from it get the flat stand-in. Banners are real renders when the
     grid has tiles (shape mode, or after attach_banner_tiles), otherwise flat
-    colors. `max_side` shrinks very large previews to fit."""
+    colors. `max_side` and `max_pixels` shrink very large previews to fit."""
     rows, cols = grid.block_rows, grid.block_cols
     woods = grid.woods or [[wood] * cols for _ in range(rows)]
     names = sorted({w for row in woods for w in row})
@@ -1000,7 +1198,11 @@ def render_preview(
             tiles[:, slot::SLOTS_PER_BLOCK_WIDTH].transpose(0, 2, 1, 3, 4)
     canvas = blocks.reshape(rows * BLOCK_PX, cols * BLOCK_PX, 3)
     img = Image.fromarray(canvas)
+    ratio = 1.0
     if max_side and max(img.size) > max_side:
         ratio = max_side / max(img.size)
+    if max_pixels and img.width * img.height * ratio * ratio > max_pixels:
+        ratio = (max_pixels / (img.width * img.height)) ** 0.5
+    if ratio < 1:
         img = img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))), Image.BOX)
     return img
