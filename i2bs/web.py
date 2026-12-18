@@ -65,7 +65,7 @@ from .convert import convert_upload
 from .image_io import ImageTooLarge, open_image
 from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
 from .image_map import (
-    GridTooWide, attach_banner_tiles, compute_block_grid_size, image_to_slot_grid, render_preview, shelf_faces,
+    GridTooWide, attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces,
 )
 from .litematic_writer import write_litematic
 from .palette import (
@@ -559,16 +559,9 @@ def _make_grid(image, settings):
 
 
 def _make_grid_unchecked(image, settings):
-    if settings["width"] is None:
-        if settings["crop_rect"] is not None:
-            l, t, r, b = settings["crop_rect"]
-            cw = max(1, round((r - l) * image.width))
-            ch = max(1, round((b - t) * image.height))
-            est_cols = max(1, round((cw / ch) * settings["height"]))
-        else:
-            est_cols, _ = compute_block_grid_size(image, settings["height"], None)
-        if est_cols > MAX_WIDTH_BLOCKS:
-            raise _too_wide(est_cols)
+    # The width limit is checked by image_to_slot_grid (max_block_cols) as soon as it has
+    # sized the grid -- after any auto-crop trim, which the page also sizes its sliders by --
+    # and before any of the heavy work.
     color_map = settings["color_map"] if settings["mode"] == "plain" else "nearest"
     common = dict(
         dyes=settings["colors"],

@@ -591,7 +591,7 @@
         </legend>
         <div class="slider-row">
           <span class="lbl">Width <b id="widthVal">32</b></span>
-          <input type="range" id="widthRange" min="1" max="300" value="32" disabled aria-label="Width in blocks">
+          <input type="range" id="widthRange" min="1" max="300" value="32" aria-label="Width in blocks">
         </div>
         <div class="slider-row">
           <span class="lbl">Height <b id="heightVal">32</b></span>
@@ -896,7 +896,7 @@ function resetToEmptyState() {
   uploadSeq++; setOriginalImage(null);
   clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++; previewAgain = false;
   state.token = null; state.suggestedWood = null; state.cropRect = null; state.cropBox = null; state.exceedsStructureLimit = false;
-  state.imageSize = null; state.grid = null;
+  state.imageSize = null; state.grid = null; syncSize();
   show($('changeImageBtn'), false); fileInput.value = '';
   show($('previewContent'), false); show($('previewPlaceholder'), true);
   show($('previewError'), false); showPreviewBusy(false); $('previewStatus').textContent = '';
@@ -965,7 +965,7 @@ async function uploadFile(file) {
     if (mySeq !== uploadSeq) return;
     showPreviewBusy(false); $('previewStatus').textContent = '';
     state.token = data.token; state.cropRect = null; state.cropBox = null;
-    state.imageSize = [data.width, data.height]; state.grid = null; syncLockedWidth();
+    state.imageSize = [data.width, data.height]; state.grid = null; syncSize();
     state.suggestedWood = data.suggested_wood;
     if (data.suggested_wood && !isMixedWood()) { $('woodSelect').value = data.suggested_wood; paintWoodSwatch(); }
     $('fileName').textContent = file.name || 'Pasted image'; $('fileName').title = file.name || '';
@@ -992,17 +992,19 @@ document.querySelectorAll('.fmt').forEach(el => el.addEventListener('change', up
 const SLIDE_WAIT = 750;    // ms a slider or the crop window must rest, mid-drag, before a preview is asked for
 const RELEASE_WAIT = 200;  // ms after letting go of one
 
-// With Lock ratio on, the width the server will pick for this height: the aspect ratio
-// of the image (or the crop) times the height, as compute_block_grid_size does. Shown
-// as the height slider moves; the preview's answer then confirms it. The last preview's
-// own aspect is used while the crop and auto-crop are as they were for it (it allows
-// for the frame auto-crop trimmed).
+// The server's size limits, as the template set the sliders' ends.
+const MAX_HEIGHT = +$('heightRange').max, MAX_WIDTH = +$('widthRange').max;
 // Python's round(): halves go to the even neighbor (76.5 -> 76), where Math.round goes up
 const roundLikePython = (x) => (Math.abs(x % 1) === 0.5 ? 2 * Math.round(x / 2) : Math.round(x));
-function lockedWidth(height) {
+
+// With Lock ratio on, the server picks the width as this aspect ratio times the height
+// (compute_block_grid_size): the image's, or the crop's. The last preview's own aspect is
+// used while the crop and auto-crop are as they were for it (it allows for the frame
+// auto-crop trimmed). null before there's an image.
+function lockAspect() {
   const g = state.grid;
   if (g && g.aspect && g.cropRect === (state.cropRect ? state.cropRect.join() : null) && g.autoCrop === $('autoCropCheck').checked) {
-    return Math.max(1, roundLikePython(g.aspect * height));
+    return g.aspect;
   }
   if (!state.imageSize) return null;
   const [W, H] = state.imageSize;
@@ -1013,13 +1015,39 @@ function lockedWidth(height) {
     w = Math.max(x0 + 1, Math.min(Math.round(r * W), W)) - x0;
     h = Math.max(y0 + 1, Math.min(Math.round(b * H), H)) - y0;
   }
-  return Math.max(1, roundLikePython(w / h * height));
+  return w / h;
 }
-function syncLockedWidth() {
-  if (!$('lockAspectCheck').checked) return;
-  const w = lockedWidth(parseInt($('heightRange').value, 10));
-  if (w === null) return;
-  $('widthRange').value = w; $('widthVal').textContent = w;  // the label shows it even past the slider's end
+const lockedWidth = (height, a = lockAspect()) => Math.max(1, roundLikePython(a * height));
+// The tallest build whose width still fits MAX_WIDTH
+function maxLockedHeight(a) {
+  let h = Math.max(1, Math.min(MAX_HEIGHT, Math.floor((MAX_WIDTH + 0.5) / a)));
+  while (h < MAX_HEIGHT && lockedWidth(h + 1, a) <= MAX_WIDTH) h++;
+  while (h > 1 && lockedWidth(h, a) > MAX_WIDTH) h--;
+  return h;
+}
+const isLocked = () => $('lockAspectCheck').checked && lockAspect() !== null;
+// The size sliders' ends and values. With Lock ratio on, both only reach sizes the
+// server accepts (Height stops where Width would pass MAX_WIDTH) and Width shows the
+// height's width; off, each goes to its own limit.
+function syncSize() {
+  const hr = $('heightRange'), wr = $('widthRange');
+  if (!isLocked()) { hr.max = MAX_HEIGHT; wr.min = 1; wr.max = MAX_WIDTH; return; }
+  const a = lockAspect(), maxH = maxLockedHeight(a);
+  hr.max = maxH;
+  if (+hr.value > maxH) hr.value = maxH;
+  $('heightVal').textContent = hr.value;
+  wr.min = lockedWidth(1, a); wr.max = lockedWidth(maxH, a);
+  wr.value = lockedWidth(+hr.value, a); $('widthVal').textContent = wr.value;
+}
+// Dragging Width with Lock ratio on sets the height whose width is closest to it.
+function setLockedWidth(w) {
+  const a = lockAspect(), maxH = maxLockedHeight(a);
+  let h = Math.max(1, Math.min(maxH, roundLikePython(w / a)));
+  for (const c of [h - 1, h + 1]) {
+    if (c >= 1 && c <= maxH && Math.abs(lockedWidth(c, a) - w) < Math.abs(lockedWidth(h, a) - w)) h = c;
+  }
+  $('heightRange').value = h; $('heightVal').textContent = h;
+  $('widthRange').value = lockedWidth(h, a); $('widthVal').textContent = $('widthRange').value;
 }
 
 function schedulePreview(delay = 250) {
@@ -1079,6 +1107,7 @@ async function runPreview() {
     // What the grid was sized from: lockedWidth() reuses it while nothing that changes it has.
     state.grid = { cols: data.block_cols, rows: data.block_rows, box: data.grid_box, aspect: data.size_aspect,
                    cropRect: state.cropRect ? state.cropRect.join() : null, autoCrop: s.auto_crop };
+    syncSize();  // the slider ends, now from the aspect the server actually sized from
     drawCropWindow(data.crop_box || null);
     $('previewImg').src = data.preview;
     timing.bytes = data.preview.length;
@@ -1127,7 +1156,7 @@ function drawCropWindow(box) {
   el.classList.remove('hidden');
   $('cropReset').classList.toggle('hidden', !state.cropRect);
 }
-function setCropRect(r, delay = RELEASE_WAIT) { state.cropRect = r; drawCropWindow(); syncLockedWidth(); schedulePreview(delay); }
+function setCropRect(r, delay = RELEASE_WAIT) { state.cropRect = r; drawCropWindow(); syncSize(); schedulePreview(delay); }
 (function () {
   const el = $('cropWindow'), img = $('originalImg');
   let drag = null;
@@ -1179,7 +1208,7 @@ function setCropRect(r, delay = RELEASE_WAIT) { state.cropRect = r; drawCropWind
       const key = [i0, j0, i1, j1].join();
       if (key === drag.last) return;  // still on the same shelf lines
       drag.last = key; drag.moved = true;
-      const rows = clamp(j1 - j0, 1, +$('heightRange').max), cols = clamp(i1 - i0, 1, +$('widthRange').max);
+      const rows = clamp(j1 - j0, 1, MAX_HEIGHT), cols = clamp(i1 - i0, 1, MAX_WIDTH);  // syncSize then keeps them in range
       $('heightRange').value = rows; $('heightVal').textContent = rows;
       if (!$('lockAspectCheck').checked) { $('widthRange').value = cols; $('widthVal').textContent = cols; }
       setCropRect([x.at(i0), y.at(j0), x.at(i1), y.at(j1)], SLIDE_WAIT);
@@ -1384,10 +1413,10 @@ function onSlide(id, show) {
 onSlide('layersRange', v => { $('layersVal').textContent = v; });
 onSlide('fidelityRange', v => { $('fidelityVal').textContent = v; });
 onSlide('edgeRange', v => { $('edgeVal').textContent = edgeLabel(parseInt(v, 10)); });
-onSlide('heightRange', v => { $('heightVal').textContent = v; syncLockedWidth(); });
-onSlide('widthRange', v => { $('widthVal').textContent = v; });
-['autoCropCheck', 'autoAlignCheck'].forEach(id => $(id).addEventListener('change', () => schedulePreview(0)));
-$('lockAspectCheck').addEventListener('change', () => { $('widthRange').disabled = $('lockAspectCheck').checked; syncLockedWidth(); schedulePreview(0); });
+onSlide('heightRange', v => { $('heightVal').textContent = v; syncSize(); });
+onSlide('widthRange', v => { if (isLocked()) setLockedWidth(+v); else $('widthVal').textContent = v; });
+['autoCropCheck', 'autoAlignCheck'].forEach(id => $(id).addEventListener('change', () => { syncSize(); schedulePreview(0); }));
+$('lockAspectCheck').addEventListener('change', () => { syncSize(); schedulePreview(0); });
 
 // ---- generate ----
 $('generateBtn').addEventListener('click', async () => {

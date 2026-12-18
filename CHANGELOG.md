@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- With Lock ratio on, the width follows the height slider as it moves, instead of after the preview comes back.
+- With Lock ratio on, the Width slider works too: dragging it sets the height whose width is closest, and the width follows the height slider as it moves (it used to be disabled, and update only once the preview came back). Both sliders stop at the largest size that fits the 300-block width limit, so Height can no longer be set to a size the server refuses; with Lock ratio off they go to their own limits (160 and 300).
 - Sliders and the crop window no longer ask for a preview while they're being dragged, unless they rest there for 0.75 s; letting go asks after 0.2 s (it was 0.12-0.35 s after every move).
 - With Auto-crop on, the crop window snaps to the build's shelves: it moves and resizes by whole shelves, and Height (and Width) change to the number of shelves inside it. The shelves keep their size, so a crop takes whole shelves off the build.
 - Auto-crop sizes the build after trimming the image's frame, so shelves are square. It used to work out the width first, which stretched the image sideways by however much frame was trimmed from the top and bottom.
