@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.3 (2026-12-18)
 
 - Pattern Layers now defaults to 6 (was 1), in the web UI, the server and the CLI (`--layers`). Extra layers are only stacked where they bring a banner closer to the image, so simple areas still get plain banners; lower it for fewer dyes and loom steps.
 
