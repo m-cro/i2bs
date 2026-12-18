@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0 (2026-12-18)
+
+- Superflat world download: a new `.zip` export (`--format world` in the CLI) holds a Minecraft save with the build already standing in it, centred on x = 0, facing where you spawn. Unzip it into your saves folder. It's a creative superflat world that stays at midday, with clear weather and no mobs, and its icon is your image. It's written in the 1.21.9 save format, so 1.21.9 to 1.21.11 open it directly, and 26.x asks "Create a backup before upgrading this world?" first: choose Upgrade and Play. The CLI's `--format all` still writes only the three schematics.
+
 ## 1.4.4 (2026-12-18)
 
 - Rotate the crop: under the original image, the ↺ and ↻ buttons turn it 90° at a time, and the Straighten slider rotates it up to 45° either way (double-click resets it). The image turns under the crop window, which stays square, and a straightened image is cut to the largest rectangle with no empty corners. Cropping, Auto-crop, shelf snapping, Lock ratio and Auto-align all work in the turned image. A crop you've drawn turns with the image on a 90° turn. The server takes `turns` and `straighten` (degrees, clockwise) with previews and builds.
