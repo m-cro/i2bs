@@ -100,6 +100,7 @@ TAG_BYTE = 1
 TAG_SHORT = 2
 TAG_INT = 3
 TAG_LONG = 4
+TAG_FLOAT = 5
 TAG_BYTE_ARRAY = 7
 TAG_STRING = 8
 TAG_LIST = 9
@@ -132,6 +133,10 @@ def nbt_short(name: str, val: int) -> bytes:
 
 def nbt_int(name: str, val: int) -> bytes:
     return nbt_tag(TAG_INT, name, _PACK_INT.pack(val))
+
+
+def nbt_float(name: str, val: float) -> bytes:
+    return nbt_tag(TAG_FLOAT, name, struct.pack(">f", val))
 
 
 def nbt_long(name: str, val: int) -> bytes:

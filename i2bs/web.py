@@ -74,6 +74,7 @@ from .palette import (
     restrict_bank, restrict_palette,
 )
 from .schem_writer import write_schem
+from .world_writer import write_world
 from . import theme_assets
 from .structure_writer import STRUCTURE_BLOCK_MAX_AXIS, write_structure
 
@@ -1003,7 +1004,7 @@ def api_generate():
     formats = data.get("formats")
     if not isinstance(formats, list):
         formats = []
-    formats = list(dict.fromkeys(f for f in formats if f in ("schem", "litematic", "nbt"))) or ["litematic"]
+    formats = list(dict.fromkeys(f for f in formats if f in ("schem", "litematic", "nbt", "world"))) or ["litematic"]
     _note(**_settings_for_log(settings), formats=",".join(formats))
 
     _sweep_sessions()  # generated files are swept too
@@ -1014,7 +1015,8 @@ def api_generate():
 def _write_schematics(session, settings, wood, formats):
     try:
         with _phase("grid"):
-            grid, palette_size, palette = _make_grid(_oriented(session, settings), settings)
+            image = _oriented(session, settings)
+        grid, palette_size, palette = _make_grid(image, settings)
     except FileNotFoundError as exc:
         return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
 
@@ -1043,6 +1045,9 @@ def _write_schematics(session, settings, wood, formats):
                         "was still written but a plain structure block won't load it. Use "
                         ".schem or .litematic instead, or lower the height."
                     )
+            elif fmt == "world":
+                path = out_dir / f"{session['name']}.zip"
+                write_world(grid, wood, path, name=session["name"], icon=image)
             else:
                 continue
             written.append({"format": fmt, "name": path.name, "url": url_for("download", token=out_token, filename=path.name)})

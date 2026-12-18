@@ -125,3 +125,73 @@ def test_every_pattern_layer_is_written_in_order():
     assert [(str(x["pattern"]), str(x["color"])) for x in layers] == [
         ("half_vertical", "blue"), ("stripe_center", "red"), ("border", "black")]
     assert "components" not in banner_item_compound(PaletteEntry(rgb=(0, 0, 0), base_color="red"))
+
+
+def _read_region(data, lx, lz):
+    import io, struct, zlib
+    loc = struct.unpack(">I", data[4 * (lx + 32 * lz):4 * (lx + 32 * lz) + 4])[0]
+    offset, count = loc >> 8, loc & 255
+    assert offset >= 2 and count >= 1
+    length, kind = struct.unpack(">IB", data[offset * 4096:offset * 4096 + 5])
+    assert kind == 2
+    raw = zlib.decompress(data[offset * 4096 + 5:offset * 4096 + 4 + length])
+    return nbtlib.File.parse(io.BytesIO(raw))
+
+
+def _section_blocks(section):
+    palette = [str(s["Name"]) for s in section["block_states"]["palette"]]
+    if "data" not in section["block_states"]:
+        return [palette[0]] * 4096
+    bits = max(4, (len(palette) - 1).bit_length())
+    per, mask = 64 // bits, (1 << bits) - 1
+    longs = [int(v) & 0xFFFFFFFFFFFFFFFF for v in section["block_states"]["data"]]
+    return [palette[(longs[i // per] >> ((i % per) * bits)) & mask] for i in range(4096)]
+
+
+def test_world(tmp_path):
+    import gzip, io, zipfile
+    from i2bs.world_writer import GROUND_Y, write_world
+    from PIL import Image
+    path = tmp_path / "w.zip"
+    write_world(_grid(), "oak", path, name="My: wall", icon=Image.new("RGB", (90, 30), (10, 20, 30)))
+    z = zipfile.ZipFile(path)
+    names = set(z.namelist())
+    assert names == {"My_ wall/level.dat", "My_ wall/region/r.-1.0.mca", "My_ wall/region/r.0.0.mca", "My_ wall/icon.png"}
+    level = nbtlib.File.parse(io.BytesIO(gzip.decompress(z.read("My_ wall/level.dat"))))["Data"]
+    assert str(level["LevelName"]) == "My: wall" and int(level["DataVersion"]) == 4554
+    gen = level["WorldGenSettings"]["dimensions"]["minecraft:overworld"]["generator"]
+    assert str(gen["type"]) == "minecraft:flat"
+    assert [(str(l["block"]), int(l["height"])) for l in gen["settings"]["layers"]][-1] == ("minecraft:grass_block", 1)
+    assert list(level["spawn"]["pos"]) == [0, GROUND_Y, 8] and float(level["spawn"]["yaw"]) == 180.0
+
+    # 2 wide, centred on x = 0: x -1 (chunk -1, region -1) and x 0 (chunk 0, region 0)
+    region = z.read("My_ wall/region/r.-1.0.mca")
+    chunk = _read_region(region, 31, 0)
+    assert int(chunk["xPos"]) == -1 and str(chunk["Status"]) == "minecraft:full"
+    bottom = next(s for s in chunk["sections"] if int(s["Y"]) == -4)
+    blocks = _section_blocks(bottom)
+    at = lambda x, y, z: blocks[(y + 64) * 256 + z * 16 + x]
+    assert at(15, -64, 5) == "minecraft:bedrock" and at(15, -61, 5) == "minecraft:grass_block"
+    assert at(15, -60, 0) == at(15, -59, 0) == "minecraft:oak_shelf" and at(15, -58, 0) == "minecraft:air"
+    assert at(14, -60, 0) == "minecraft:air"
+    entities = {(int(e["x"]), int(e["y"])): e for e in chunk["block_entities"]}
+    assert set(entities) == {(-1, -60), (-1, -59)}
+    top = entities[(-1, -59)]  # image row 0, the left block: RED RED STRIPED
+    assert [str(i["id"]) for i in top["Items"]] == ["minecraft:red_banner"] * 2 + ["minecraft:blue_banner"]
+    assert str(entities[(-1, -60)]["Items"][0]["id"]) == "minecraft:white_banner"
+    right = _read_region(z.read("My_ wall/region/r.0.0.mca"), 0, 0)
+    assert {(int(e["x"]), int(e["y"])) for e in right["block_entities"]} == {(0, -60), (0, -59)}
+    assert str(right["block_entities"][0]["id"]) == "minecraft:shelf"
+
+
+def test_world_section_packing_round_trips():
+    import numpy as np
+    from i2bs.world_writer import _pack_section
+    rng = np.random.default_rng(0)
+    for bits in (4, 5, 7):
+        idx = rng.integers(0, 1 << bits, 4096).astype(np.uint64)
+        data = _pack_section(idx, bits)
+        per = 64 // bits
+        longs = np.frombuffer(data, dtype=">u8").astype(np.uint64)
+        out = [(int(longs[i // per]) >> ((i % per) * bits)) & ((1 << bits) - 1) for i in range(4096)]
+        assert out == idx.tolist() and len(longs) == -(-4096 // per)

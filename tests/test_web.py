@@ -153,11 +153,17 @@ def test_preview_and_generate_flat_palette(client):
     assert body["block_rows"] == 8 and body["preview"].startswith("data:image/png")
 
     gen = client.post("/api/generate", json={
-        "token": token, "mode": "all", "height": 8, "formats": ["schem", "litematic", "nbt"],
+        "token": token, "mode": "all", "height": 8, "formats": ["schem", "litematic", "nbt", "world"],
+        "turns": 1,
     })
     assert gen.status_code == 200
     files = gen.get_json()["files"]
-    assert {f["format"] for f in files} == {"schem", "litematic", "nbt"}
+    assert {f["format"] for f in files} == {"schem", "litematic", "nbt", "world"}
+    world = next(f for f in files if f["format"] == "world")
+    assert world["name"].endswith(".zip")
+    import zipfile
+    names = zipfile.ZipFile(io.BytesIO(client.get(world["url"]).data)).namelist()
+    assert any(n.endswith("/level.dat") for n in names) and any(n.endswith("/icon.png") for n in names)
     for f in files:
         assert " " not in f["name"] and "(" not in f["name"]  # sanitized filename
         dl = client.get(f["url"])

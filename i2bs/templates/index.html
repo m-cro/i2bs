@@ -641,6 +641,7 @@
         <label class="fmt-card"><input type="checkbox" class="fmt" value="litematic" checked><span class="ext">.litematic</span><span class="for">Litematica</span></label>
         <label class="fmt-card"><input type="checkbox" class="fmt" value="schem"><span class="ext">.schem</span><span class="for">WorldEdit / FAWE</span></label>
         <label class="fmt-card"><input type="checkbox" class="fmt" value="nbt"><span class="ext">.nbt</span><span class="for">48 Blocks Max</span></label>
+        <label class="fmt-card" title="A superflat creative world with the build already standing in it, facing where you spawn. Unzip it into your Minecraft saves folder. It's saved in the 1.21.9 format, so newer versions ask to upgrade it first: choose Upgrade and Play"><input type="checkbox" class="fmt" value="world"><span class="ext">.zip</span><span class="for">Superflat world</span></label>
       </div>
       <button type="button" class="primary" id="generateBtn" disabled>Generate schematic</button>
       <div id="generateStatus" class="status-line" aria-live="polite"></div>
@@ -1509,7 +1510,7 @@ $('generateBtn').addEventListener('click', async () => {
     }, timing);
     const esc = (t) => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     $('downloads').innerHTML = `<div class="done">Done &mdash; ${data.block_cols} × ${data.block_rows} blocks. Files downloaded; grab them again here:</div>` +
-      data.files.map(f => `<a href="${esc(f.url)}" download>&darr; .${esc(f.format)}<small>${esc(f.name)}</small></a>`).join('');
+      data.files.map(f => `<a href="${esc(f.url)}" download>&darr; .${esc(f.name.split('.').pop())}<small>${esc(f.name)}</small></a>`).join('');
     // Also save the files right away, one click instead of two.
     data.files.forEach((f, i) => setTimeout(() => {
       const a = document.createElement('a'); a.href = f.url; a.download = '';

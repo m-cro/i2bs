@@ -18,12 +18,14 @@ from .palette import (
     restrict_palette,
 )
 from .schem_writer import write_schem
+from .world_writer import write_world
 from .structure_writer import write_structure
 
 MODES = ("shape", "color", "plain")
 # Older names: "detailed" became color; "custom" and "all" became plain.
 OLD_MODES = {"detailed": "color", "custom": "plain", "all": "plain"}
-FORMATS = ("schem", "litematic", "nbt", "all")
+FORMATS = ("schem", "litematic", "nbt", "world", "all")
+SCHEMATIC_FORMATS = ("schem", "litematic", "nbt")  # what "all" writes
 
 
 def build_palette(mode: str, assets_path: str | None, colors: tuple[str, ...]):
@@ -52,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=(*MODES, *OLD_MODES), metavar="{shape,color,plain}", default="shape", help="Pattern mode (default: shape). 'shape' compares each banner's patch of the image with what every banner actually looks like, so patterns follow edges (ignores --color-fidelity). 'color' (formerly 'detailed') picks banners and their pattern layers for the closest average color. 'plain' uses plain banners, one dye each (formerly 'custom'; 'all' still means plain in all 16 colors)")
     parser.add_argument("--colors", default=",".join(DYE_COLORS), metavar="NAMES", help=f"Comma-separated dye colors to use, in every mode: banners and their pattern layers use only these (default: all 16). One or more of: {', '.join(DYE_COLORS)}")
     parser.add_argument("--color-map", choices=("nearest", "scale"), default="nearest", help="Plain mode only. nearest: each pixel snaps to the closest selected color (default). scale (color range scaling): stretch the image's light-to-dark range across the selected colors, dark to light, so even a dim image uses all of them; --color-fidelity doesn't apply")
-    parser.add_argument("--format", choices=FORMATS, default="all", help="Output schematic format(s) (default: all)")
+    parser.add_argument("--format", choices=FORMATS, default="all", help="Output format: a schematic, or world for a superflat Minecraft world (.zip) with the build in it; all writes the three schematics (default: all)")
     parser.add_argument("--height", type=int, required=True, help="Build height, in blocks (shelf rows)")
     parser.add_argument("--width", type=int, default=None, help="Build width, in blocks. Defaults to the image's own aspect ratio; setting this explicitly stretches/squashes the image to fit")
     parser.add_argument("--wood", choices=(*WOOD_VARIANTS, MIXED_WOOD), default="oak", help=f"Shelf wood variant (default: oak). '{MIXED_WOOD}' lets every block pick its own wood from --woods, whichever best matches the image around its banners")
@@ -145,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         render_preview(grid, wood=args.wood, faces=shelf_faces(textures, used)).save(preview_path)
         print(f"Wrote {preview_path}", file=sys.stderr)
 
-    formats = FORMATS[:-1] if args.format == "all" else (args.format,)
+    formats = SCHEMATIC_FORMATS if args.format == "all" else (args.format,)
     for fmt in formats:
         if fmt == "schem":
             path = out_base.with_suffix(".schem")
@@ -156,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         elif fmt == "nbt":
             path = out_base.with_suffix(".nbt")
             write_structure(grid, args.wood, path)
+        elif fmt == "world":
+            path = out_base.with_suffix(".zip")
+            write_world(grid, args.wood, path, name=out_base.stem, icon=image)
         print(f"Wrote {path}", file=sys.stderr)
 
     return 0
