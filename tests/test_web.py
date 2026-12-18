@@ -515,3 +515,12 @@ def test_image_to_slot_grid_stops_when_cancelled():
     from i2bs.palette import build_all_palette
     with pytest.raises(Cancelled):
         image_to_slot_grid(Image.new("RGB", (60, 40)), 4, build_all_palette(), cancelled=lambda: True)
+
+
+def test_rotation_settings_are_parsed_and_clamped():
+    s = web._parse_settings({})
+    assert (s["turns"], s["straighten"]) == (0, 0.0)
+    s = web._parse_settings({"turns": "5", "straighten": "-80"})
+    assert (s["turns"], s["straighten"]) == (1, -45.0)
+    s = web._parse_settings({"turns": "x", "straighten": "nan"})
+    assert (s["turns"], s["straighten"]) == (0, 0.0)

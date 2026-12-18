@@ -47,6 +47,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -65,7 +66,7 @@ from .convert import convert_upload
 from .image_io import ImageTooLarge, open_image
 from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
 from .image_map import (
-    Cancelled, GridTooWide, attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces,
+    MAX_STRAIGHTEN, Cancelled, GridTooWide, attach_banner_tiles, orient_image, image_to_slot_grid, render_preview, shelf_faces,
 )
 from .litematic_writer import write_litematic
 from .palette import (
@@ -752,6 +753,11 @@ def _parse_settings(args) -> dict:
     auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
     perceptual = str(args.get("perceptual", "1")).lower() in ("1", "true", "on")  # Prioritize hue
     auto_color = str(args.get("auto_color", "1")).lower() in ("1", "true", "on")  # Auto balance
+    try:
+        turns = int(args.get("turns", 0)) % 4  # quarter turns clockwise
+    except (TypeError, ValueError):
+        turns = 0
+    straighten = round(max(-MAX_STRAIGHTEN, min(MAX_STRAIGHTEN, _finite_float(args.get("straighten", 0), 0.0))), 1)
     crop_rect = None
     try:
         vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
@@ -777,6 +783,7 @@ def _parse_settings(args) -> dict:
         "auto_crop": auto_crop,
         "auto_align": auto_align, "crop_offset": tuple(crop_offset), "crop_rect": crop_rect,
         "layers": layers, "perceptual": perceptual, "auto_color": auto_color,
+        "turns": turns, "straighten": straighten,
     }
 
 
@@ -825,7 +832,35 @@ def _settings_for_log(settings: dict) -> dict:
         "mode": settings["mode"], "height": settings["height"], "width": settings["width"],
         "layers": settings["layers"], "wood": settings["wood"], "colors": len(settings["colors"]),
         "perceptual": int(settings["perceptual"]), "auto_color": int(settings["auto_color"]),
+        **({"turns": settings["turns"]} if settings["turns"] else {}),
+        **({"straighten": settings["straighten"]} if settings["straighten"] else {}),
     }
+
+
+# The upload turned and straightened as the page asked (see orient_image), kept for the
+# last few: every preview of a rotated image needs it, and redoing it costs as much as
+# the rest of a small preview.
+_oriented_cache: "OrderedDict[tuple, tuple[Image.Image, Image.Image]]" = OrderedDict()
+_oriented_lock = threading.Lock()
+
+
+def _oriented(session: dict, settings: dict) -> Image.Image:
+    image, turns, degrees = session["image"], settings["turns"], settings["straighten"]
+    if not turns and not degrees:
+        return image
+    key = (id(image), turns, degrees)
+    with _oriented_lock:
+        hit = _oriented_cache.get(key)
+        if hit is not None and hit[0] is image:
+            _oriented_cache.move_to_end(key)
+            return hit[1]
+    with _phase("orient"):
+        out = orient_image(image, turns, degrees)
+    with _oriented_lock:
+        _oriented_cache[key] = (image, out)  # holding the source keeps its id from being reused
+        while len(_oriented_cache) > 2:
+            _oriented_cache.popitem(last=False)
+    return out
 
 
 @app.route("/", methods=["GET"])
@@ -919,7 +954,7 @@ def api_preview():
         check()
         try:
             with _phase("grid"):
-                grid, palette_size, palette = _make_grid(session["image"], settings, cancelled=superseded)
+                grid, palette_size, palette = _make_grid(_oriented(session, settings), settings, cancelled=superseded)
         except FileNotFoundError as exc:
             return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
         except Cancelled:
@@ -979,7 +1014,7 @@ def api_generate():
 def _write_schematics(session, settings, wood, formats):
     try:
         with _phase("grid"):
-            grid, palette_size, palette = _make_grid(session["image"], settings)
+            grid, palette_size, palette = _make_grid(_oriented(session, settings), settings)
     except FileNotFoundError as exc:
         return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
 

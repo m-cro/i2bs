@@ -13,6 +13,7 @@ to match the source image's aspect ratio.
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -36,6 +37,38 @@ except ImportError:  # pragma: no cover - pure-Python fallback if extension not 
     _native = None
 
 SLOTS_PER_BLOCK_WIDTH = 3
+
+
+MAX_STRAIGHTEN = 45.0  # degrees either way; quarter turns cover the rest
+
+
+def straightened_box(width: int, height: int, degrees: float) -> tuple[int, int]:
+    """Size of what `orient_image` keeps when it straightens a width x height picture by
+    `degrees`: the largest centred rectangle of the picture's own shape that the rotated
+    picture still fills, so no empty corners show. (The page works it out the same way.)"""
+    a = math.radians(abs(degrees))
+    c, s = math.cos(a), math.sin(a)
+    scale = min(width / (width * c + height * s), height / (width * s + height * c))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def orient_image(image: Image.Image, turns: int = 0, degrees: float = 0.0) -> Image.Image:
+    """`image` turned `turns` quarter turns clockwise, then rotated `degrees` clockwise
+    about its centre (straightened) and cut to straightened_box: what the web page's crop
+    window sits over, so crops, auto-crop and the grid all work in this frame."""
+    turns %= 4
+    if turns:
+        image = image.transpose((None, Image.Transpose.ROTATE_270, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_90)[turns])
+    if not degrees:
+        return image
+    w, h = image.size
+    cw, ch = straightened_box(w, h, degrees)
+    a = math.radians(degrees)
+    c, s = math.cos(a), math.sin(a)
+    # output (x, y) shows input  [[c, s], [-s, c]] (x - out_centre) + in_centre
+    ox, oy, ix, iy = cw / 2, ch / 2, w / 2, h / 2
+    data = (c, s, ix - c * ox - s * oy, -s, c, iy + s * ox - c * oy)
+    return image.transform((cw, ch), Image.Transform.AFFINE, data, resample=Image.Resampling.BICUBIC)
 
 
 class Cancelled(Exception):

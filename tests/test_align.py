@@ -134,3 +134,16 @@ def test_auto_color_whitens_a_dim_warm_white():
     arr[:10] = (20, 18, 16)
     out = np.asarray(_auto_color(Image.fromarray(arr)), dtype=float)[30, 30]
     assert out.min() > 220 and out.max() - out.min() < 8
+
+
+def test_orient_image_turns_clockwise_and_keeps_only_picture():
+    from i2bs.image_map import orient_image, straightened_box
+    img = Image.new("RGB", (40, 20), (255, 255, 255))
+    img.paste((255, 0, 0), (0, 0, 4, 4))  # top-left
+    turned = orient_image(img, 1)
+    assert turned.size == (20, 40) and turned.getpixel((18, 1)) == (255, 0, 0)  # now top-right
+    assert orient_image(img, 4).size == img.size
+    out = orient_image(Image.new("RGB", (400, 200), (255, 255, 255)), 0, 12.5)
+    assert out.size == straightened_box(400, 200, 12.5) and out.width < 400
+    assert out.width / out.height == pytest.approx(2, rel=0.02)
+    assert np.asarray(out).min() > 240  # no empty corners
