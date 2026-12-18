@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.2 (2026-12-18)
 
 - Auto balance (was Auto color) is now on by default, in the web UI and the CLI (`--no-auto-balance` turns it off; `--auto-color` still works).
 - Match by eye is now called Prioritize hue (`--no-prioritize-hue` in the CLI turns it off; `--rgb-match` still works).

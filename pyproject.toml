@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "i2bs"
-version = "1.4.1"
+version = "1.4.2"
 description = "Turn any image into Minecraft pixel art built from shelves full of banners (.litematic, .schem, .nbt)."
 readme = "README.md"
 requires-python = ">=3.11"
