@@ -88,7 +88,7 @@ KEEP_UPLOADS = 0  # newest uploads kept in ARCHIVE_DIR; 0 (the default) saves no
 _archive_lock = threading.Lock()
 
 MAX_HEIGHT_BLOCKS = 160
-DEFAULT_LAYERS = 1  # pattern layers per banner, shape and color modes (up to MAX_LAYERS)
+DEFAULT_LAYERS = 6  # pattern layers per banner, shape and color modes (up to MAX_LAYERS)
 DEFAULT_HEIGHT = 64  # blocks, when a request leaves the size out (the page starts there too)
 MAX_WIDTH_BLOCKS = 300
 # The live preview is sent at full size (48 px per block, so banners stay sharp when it's

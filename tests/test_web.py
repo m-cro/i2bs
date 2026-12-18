@@ -295,7 +295,7 @@ def test_background_images_without_a_jar_use_flat_stand_ins(client, monkeypatch,
     assert b'id="lockAspectCheck"' in client.get("/").data
 
 
-@pytest.mark.parametrize("raw, expected", [(None, 1), ("3", 3), ("9", 6), ("0", 1), ("abc", 1)])
+@pytest.mark.parametrize("raw, expected", [(None, web.DEFAULT_LAYERS), ("3", 3), ("9", 6), ("0", 1), ("abc", web.DEFAULT_LAYERS)])
 def test_layers_setting_is_clamped(raw, expected):
     args = {} if raw is None else {"layers": raw}
     assert web._parse_settings(args)["layers"] == expected

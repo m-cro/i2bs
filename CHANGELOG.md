@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pattern Layers now defaults to 6 (was 1), in the web UI, the server and the CLI (`--layers`). Extra layers are only stacked where they bring a banner closer to the image, so simple areas still get plain banners; lower it for fewer dyes and loom steps.
+
 ## 1.4.2 (2026-12-18)
 
 - Auto balance (was Auto color) is now on by default, in the web UI and the CLI (`--no-auto-balance` turns it off; `--auto-color` still works).
