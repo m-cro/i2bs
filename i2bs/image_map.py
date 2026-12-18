@@ -220,33 +220,112 @@ def _phase_offsets(size: int, cells: int) -> list[int]:
     return sorted({round(f * cell) for f in _PHASE_FRACTIONS})
 
 
+# Perceptual matching: colors are compared in an orthonormal basis of lightness (the gray
+# axis) and two color-difference axes, with the color axes stretched by CHROMA_WEIGHT. A wrong
+# tint then costs more than the same RGB distance in brightness: Minecraft's dyes jump from
+# light gray (157) to white (250), and in plain RGB distance a photo's off-white (a dim
+# 175-205) was often nearer pink, or pink mixed with white, than anything neutral. A fixed
+# linear map, so every sum of squared differences (matching, layer stacking, dithering)
+# stays exact; it just runs on transformed colors.
+CHROMA_WEIGHT = 2.0
+_OPPONENT = np.array([
+    [1.0, 1.0, 1.0] / np.sqrt(3),
+    [1.0, -1.0, 0.0] / np.sqrt(2),
+    [1.0, 1.0, -2.0] / np.sqrt(6),
+])
+_PERCEPTUAL = np.diag([1.0, CHROMA_WEIGHT, CHROMA_WEIGHT]) @ _OPPONENT
+_perceptual_lock = threading.Lock()
+
+
+def _perceptual_bank(bank: ShapeBank) -> ShapeBank:
+    """The bank with its patches in the perceptual space (kept on the bank): the same
+    banners, entries and tiles, matched by look."""
+    made = bank.__dict__.get("_perceptual")
+    if made is None:
+        with _perceptual_lock:
+            made = bank.__dict__.get("_perceptual")
+            if made is None:
+                p = bank.patches.reshape(len(bank.patches), -1, 3).astype(np.float64) @ _PERCEPTUAL.T
+                made = ShapeBank(
+                    entries=bank.entries, patches=np.ascontiguousarray(p.reshape(len(p), -1), dtype=np.float32),
+                    tiles=bank.tiles, pattern_alpha=bank.pattern_alpha,
+                )
+                bank.__dict__["_perceptual"] = made
+    return made
+
+
+# Auto color: the brightest fairly neutral part of a photo is taken to be white or gray in
+# life, and the color cast that keeps it off neutral is taken out (each channel's gain kept
+# within these limits); then levels are stretched so the image runs from near black to white.
+_AUTO_COLOR_GAIN = (0.85, 1.18)
+_AUTO_COLOR_WHITE_PCT = 99.0   # percentile of brightness taken as white (ignores small highlights)
+_AUTO_COLOR_BLACK_PCT = 0.5
+_AUTO_COLOR_MAX_STRETCH = 2.0
+_LUMA709 = np.array([0.2126, 0.7152, 0.0722])
+
+
+def _auto_color(image: Image.Image) -> Image.Image:
+    """White balance and levels, as a per-channel lookup table worked out from a small copy.
+    An image that already runs to white with neutral whites (most graphics) comes back as it was."""
+    small = image.copy()
+    small.thumbnail((320, 320))
+    a = np.asarray(small, dtype=np.float64).reshape(-1, 3)
+    if not len(a):
+        return image
+    luma = a @ _LUMA709
+    hi_c, lo_c = a.max(axis=1), a.min(axis=1)
+    saturation = (hi_c - lo_c) / np.maximum(hi_c, 1.0)
+    ref = a[(luma >= np.percentile(luma, 90)) & (saturation < 0.3) & (hi_c < 250)]
+    gains = np.ones(3)
+    if len(ref) >= max(20, 0.005 * len(a)):
+        mean = ref.mean(axis=0)
+        gains = np.clip(mean.mean() / np.maximum(mean, 1.0), *_AUTO_COLOR_GAIN)
+    luma = (a * gains) @ _LUMA709
+    black = min(float(np.percentile(luma, _AUTO_COLOR_BLACK_PCT)), 48.0)
+    white = float(np.percentile(luma, _AUTO_COLOR_WHITE_PCT))
+    scale = 1.0 if white - black < 40 else min(255.0 / (white - black), _AUTO_COLOR_MAX_STRETCH)
+    if scale == 1.0:
+        black = 0.0
+    v = np.arange(256, dtype=np.float64)
+    lut = np.concatenate([np.clip((v * g - black) * scale, 0, 255) for g in gains]).round().astype(np.uint8)
+    if np.array_equal(lut, np.tile(np.arange(256, dtype=np.uint8), 3)):
+        return image
+    return image.point(lut.tolist())
+
+
 class _Resampled:
     """The image resampled onto the slot grid, PATCH_W x PATCH_H pixels per slot, the way
     shape mode sees it: kept as 8-bit (one array per filter in use) and handed out as
     float32 patches a few at a time. Held as float, the whole thing ran to 700 MB at the
     largest builds."""
 
-    def __init__(self, image: Image.Image, cols: int, rows: int, edge_amount: float):
+    def __init__(self, image: Image.Image, cols: int, rows: int, edge_amount: float,
+                 transform: np.ndarray | None = None):
         self.cols, self.rows = cols, rows
+        self.transform = transform  # (3, 3): patches come out in that color space (see _perceptual_space)
         self.edge_amount = e = max(0.0, min(1.0, edge_amount))
         size = (cols * PATCH_W, rows * PATCH_H)
         self.color = np.asarray(image.resize(size, _COLOR_FILTER)) if e < 1 else None
         self.edge = np.asarray(image.resize(size, _EDGE_FILTER)) if e > 0 else None
 
-    def _blend(self, pick) -> np.ndarray:
+    def _blend(self, pick, transformed: bool = True) -> np.ndarray:
         e = self.edge_amount
         if self.edge is None:
-            return pick(self.color).astype(np.float32)
-        if self.color is None:
-            return pick(self.edge).astype(np.float32)
-        return pick(self.color).astype(np.float32) * (1 - e) + pick(self.edge).astype(np.float32) * e
+            out = pick(self.color).astype(np.float32)
+        elif self.color is None:
+            out = pick(self.edge).astype(np.float32)
+        else:
+            out = pick(self.color).astype(np.float32) * (1 - e) + pick(self.edge).astype(np.float32) * e
+        if transformed and self.transform is not None:
+            out = (out.reshape(len(out), -1, 3) @ self.transform.T.astype(np.float32)).reshape(len(out), -1)
+        return out
 
-    def rows_patches(self, r0: int, r1: int) -> np.ndarray:
+    def rows_patches(self, r0: int, r1: int, transformed: bool = True) -> np.ndarray:
         """((r1 - r0) * cols, PATCH_H*PATCH_W*3) float32: slot rows r0..r1-1, row by row."""
         def pick(a):
             band = a[r0 * PATCH_H:r1 * PATCH_H].reshape(r1 - r0, PATCH_H, self.cols, PATCH_W, 3)
             return band.transpose(0, 2, 1, 3, 4).reshape((r1 - r0) * self.cols, -1)
-        return np.ascontiguousarray(self._blend(pick))
+        return np.ascontiguousarray(self._blend(pick, transformed))
 
     def slot_patches(self, slots: np.ndarray) -> np.ndarray:
         """(len(slots), PATCH_H*PATCH_W*3) float32 for the given flat slot indices."""
@@ -269,7 +348,7 @@ def _edge_slots(res: _Resampled) -> np.ndarray:
     band = max(1, 4096 // max(1, cols))  # rows at a time, so huge builds stay small in memory
     for r0 in range(0, rows, band):
         r1 = min(rows, r0 + band)
-        p = res.rows_patches(r0, r1).reshape(-1, PATCH_H, PATCH_W, 3)
+        p = res.rows_patches(r0, r1, transformed=False).reshape(-1, PATCH_H, PATCH_W, 3)
         dx = np.abs(np.diff(p, axis=2)).sum(axis=3).max(axis=(1, 2))
         dy = np.abs(np.diff(p, axis=1)).sum(axis=3).max(axis=(1, 2))
         strength[r0 * cols:r1 * cols] = np.maximum(dx, dy)
@@ -336,7 +415,7 @@ def _shape_phase_score(bank: ShapeBank, edge_amount: float, slots: np.ndarray, i
     cand_T = np.ascontiguousarray(cand.T)
 
     def score(img: Image.Image) -> float:
-        src = src0 if img is image else _Resampled(img, cols, rows, edge_amount).slot_patches(slots)
+        src = src0 if img is image else _Resampled(img, cols, rows, edge_amount, res.transform).slot_patches(slots)
         total = 0.0
         for lo in range(0, len(src), 512):
             s = src[lo:lo + 512]
@@ -613,6 +692,8 @@ def image_to_slot_grid(
     dyes: tuple[str, ...] | None = None,
     max_block_cols: int | None = None,
     cancelled: Callable[[], bool] | None = None,
+    perceptual: bool = False,
+    auto_color: bool = False,
 ) -> SlotGrid:
     """`color_map` ("nearest" or "scale", flat palettes only): "nearest" snaps each
     pixel to the closest palette color; "scale" stretches the image's brightness
@@ -642,6 +723,15 @@ def image_to_slot_grid(
 
     `max_block_cols` raises GridTooWide if the grid would be wider (auto-crop sizes the
     grid after trimming, so a caller's own estimate can come out a little low).
+
+    `perceptual` compares colors the way the eye does more than plain RGB distance does:
+    a wrong tint counts for more than a wrong brightness (see _perceptual_space), so light
+    neutrals stay neutral instead of turning pink or tan. It applies to Shape-Matched mode
+    (pattern layers included) and to picking each banner's color in the flat modes, but
+    not to closest-average's extra layers or "scale" color mapping.
+
+    `auto_color` white-balances the image and stretches its levels first (see
+    _auto_color), so what was white in front of the camera can use white banners.
 
     `cancelled`, if given, is asked now and then during the slow parts; once it says
     True, the work stops by raising Cancelled.
@@ -686,16 +776,21 @@ def image_to_slot_grid(
         )
         box = (origin[0] + inner[0], origin[1] + inner[1], origin[0] + inner[2], origin[1] + inner[3])
         crop_slack = (slack[0] / full_w, slack[1] / full_h)
+    if auto_color:
+        rgb_image = _auto_color(rgb_image)
+    space = _PERCEPTUAL if perceptual else None
     if dyes is not None and shape_bank is not None:
         shape_bank = restrict_bank(shape_bank, dyes)
+    if shape_bank is not None and perceptual:
+        shape_bank = _perceptual_bank(shape_bank)
     # Shape mode's resampled image, shared by the grid alignment and the matching.
-    res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount) if shape_bank is not None else None
+    res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount, space) if shape_bank is not None else None
     if auto_align:
         # Slide the grid a fraction of a banner to where the image's edges fit it best.
         ox, oy = _grid_phase(rgb_image, slot_cols, block_rows, edge_amount, shape_bank, cancelled, res)
         if ox or oy:
             rgb_image = _shift_image(rgb_image, ox, oy)
-            res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount) if shape_bank is not None else None
+            res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount, space) if shape_bank is not None else None
             box = (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
     grid_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
     box = (max(0, box[0]), max(0, box[1]), min(full_w, box[2]), min(full_h, box[3]))
@@ -727,6 +822,10 @@ def image_to_slot_grid(
     if max_layers > 1 and pattern_alpha and any(e.layers for e in palette):
         layering = _AverageLayers(palette, pattern_alpha, max_layers, allowed)
 
+    if space is not None and color_map != "scale" and layering is None:
+        # Matching and dithering are sums of squared color differences: in the perceptual
+        # space they're simply done on transformed colors (the indices mean the same).
+        pixels, palette_matrix = pixels @ space.T, palette_matrix @ space.T
     if color_map == "scale":
         pixels, flat_idx = _scale_to_palette(pixels, palette_matrix)
         starts = None
@@ -815,7 +914,7 @@ _LAYER_STARTS = 6
 
 def _stack_layers(
     target: np.ndarray, current: np.ndarray, alphas: np.ndarray, budget: np.ndarray, used: np.ndarray,
-    allowed: np.ndarray | None = None,
+    allowed: np.ndarray | None = None, dye: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
     """Greedily stack up to `extra` pattern layers on each banner.
 
@@ -831,7 +930,7 @@ def _stack_layers(
     a repeat can look like a small gain that isn't real). `allowed` (16,) limits the
     dyes a layer may use (None: all). Returns (new banners,
     added (pattern index, dye index) layers per slot)."""
-    dye = np.array(list(DYE_COLORS.values()), dtype=np.float64)
+    dye = np.array(list(DYE_COLORS.values()), dtype=np.float64) if dye is None else np.asarray(dye, dtype=np.float64)
     if _native is not None:
         N, px, _ = target.shape
         K = alphas.shape[0]
@@ -1141,13 +1240,15 @@ def _bank_layer_sums(cand: np.ndarray, alphas: np.ndarray) -> np.ndarray:
 
 def _best_stacks(
     src: np.ndarray, cand: np.ndarray, starts: np.ndarray, start_layers: np.ndarray, start_used: np.ndarray,
-    layer_alphas: np.ndarray, max_layers: int, allowed: np.ndarray | None,
+    layer_alphas: np.ndarray, max_layers: int, allowed: np.ndarray | None, dye_colors: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
     """Shape mode's layer stacking: for each slot (src: (n, D) patches), stack layers onto
     each of its banners `starts` ((n, m) bank indices) with _stack_layers and keep the one
     that ends closest. Returns (which start, (n,); the layers added to it, per slot)."""
     n, m = starts.shape
     px = PATCH_H * PATCH_W
+    if dye_colors is None:
+        dye_colors = np.array(list(DYE_COLORS.values()), dtype=np.float64)
     if _native is not None and hasattr(_native, "stack_best_start"):
         K = len(layer_alphas)
         pick = np.empty(n, dtype=np.int64)
@@ -1159,7 +1260,7 @@ def _best_stacks(
             np.ascontiguousarray(src, dtype=np.float32), np.ascontiguousarray(cand, dtype=np.float32), starts,
             np.ascontiguousarray(start_layers, dtype=np.int64), np.ascontiguousarray(start_used, dtype=np.uint8),
             np.ascontiguousarray(layer_alphas, dtype=np.float64),
-            np.ascontiguousarray(list(DYE_COLORS.values()), dtype=np.float64),
+            np.ascontiguousarray(dye_colors, dtype=np.float64),
             np.ones(16, dtype=np.uint8) if allowed is None else np.ascontiguousarray(allowed, dtype=np.uint8),
             n, len(cand), px, K, m, max_layers, max_layers, _LAYER_MIN_RATIO, _LAYER_MIN_GAIN,
             pick, out_k, out_c, out_len, out_err, _bank_layer_sums(cand, layer_alphas),
@@ -1169,7 +1270,7 @@ def _best_stacks(
     budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
     used = start_used[starts.reshape(-1)].copy()
     final, added = _stack_layers(target, cand[starts.reshape(-1)].reshape(len(target), -1, 3),
-                                 layer_alphas, budget, used, allowed)
+                                 layer_alphas, budget, used, allowed, dye_colors)
     pick = ((target - final) ** 2).sum(axis=(1, 2)).reshape(n, m).argmin(axis=1)
     return pick, [added[i * m + pick[i]] for i in range(n)]
 
@@ -1259,6 +1360,9 @@ def _shape_grid(
             bank.pattern_alpha[n].reshape(TILE_H, 2, TILE_W, 2).mean(axis=(1, 3)).reshape(-1) for n in layer_names
         ])
         dye_names = list(DYE_COLORS)
+        dye_colors = np.array(list(DYE_COLORS.values()), dtype=np.float64)
+        if res.transform is not None:
+            dye_colors = dye_colors @ res.transform.T
         start_layers = np.array([len(e.layers) for e in bank.entries], dtype=np.int64)
         layer_index = {n: i for i, n in enumerate(layer_names)}
         start_used = np.zeros((len(bank.entries), len(layer_names)), dtype=bool)
@@ -1304,7 +1408,7 @@ def _shape_grid(
             if len(slots):
                 starts = np.ascontiguousarray(row_topk[slots])  # (n, m) candidate indices
                 pick, added = _best_stacks(
-                    src[slots], cand, starts, start_layers, start_used, layer_alphas, max_layers, allowed,
+                    src[slots], cand, starts, start_layers, start_used, layer_alphas, max_layers, allowed, dye_colors,
                 )
                 made = [i for i in range(len(slots)) if added[i]]
                 stacks = []
@@ -1317,7 +1421,10 @@ def _shape_grid(
                     # (composited at full resolution) beats the plain best match by a real margin.
                     ss = slots[made]
                     real_tiles = np.stack([t for _, t in stacks])
-                    real = ((src[ss] - real_tiles.reshape(len(ss), -1).astype(np.float32)) ** 2).sum(axis=1)
+                    real_tiles = real_tiles.reshape(len(ss), -1, 3).astype(np.float32)
+                    if res.transform is not None:
+                        real_tiles = real_tiles @ res.transform.T.astype(np.float32)
+                    real = ((src[ss] - real_tiles.reshape(len(ss), -1)) ** 2).sum(axis=1)
                     for j in np.flatnonzero(real < best_val[ss] - _LAYER_MIN_GAIN * PATCH_H * PATCH_W):
                         row_entries[ss[j]], row_tiles[ss[j]] = stacks[j]
         entries.append(row_entries)

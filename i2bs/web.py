@@ -89,6 +89,7 @@ _archive_lock = threading.Lock()
 
 MAX_HEIGHT_BLOCKS = 160
 DEFAULT_LAYERS = 1  # pattern layers per banner, shape and color modes (up to MAX_LAYERS)
+DEFAULT_HEIGHT = 64  # blocks, when a request leaves the size out (the page starts there too)
 MAX_WIDTH_BLOCKS = 300
 # The live preview is sent at full size (48 px per block, so banners stay sharp when it's
 # zoomed into) up to this many pixels (4096 x 4096, which phones still decode); bigger
@@ -617,6 +618,7 @@ def _make_grid_unchecked(image, settings, cancelled=None):
         auto_crop=settings["auto_crop"],
         auto_align=settings["auto_align"], crop_offset=settings["crop_offset"],
         crop_rect=settings["crop_rect"], max_block_cols=MAX_WIDTH_BLOCKS, cancelled=cancelled,
+        perceptual=settings["perceptual"], auto_color=settings["auto_color"],
         wood_faces=_shelf_faces(settings["woods"]) if settings["wood"] == MIXED_WOOD else None,
     )
     if settings["mode"] == "shape":
@@ -717,18 +719,18 @@ def _parse_settings(args) -> dict:
     edge_priority = _finite_float(args.get("edge_priority", 0), 0.0)
     edge_amount = max(0.0, min(1.0, edge_priority / 100))
     try:
-        height = int(args.get("height", 32))
+        height = int(args.get("height", DEFAULT_HEIGHT))
     except (TypeError, ValueError):
-        height = 32
+        height = DEFAULT_HEIGHT
     height = max(1, min(height, MAX_HEIGHT_BLOCKS))
 
     lock_aspect = str(args.get("lock_aspect", "1")).lower() in ("1", "true", "on")
     width = None
     if not lock_aspect:
         try:
-            width = int(args.get("width", 32))
+            width = int(args.get("width", DEFAULT_HEIGHT))
         except (TypeError, ValueError):
-            width = 32
+            width = DEFAULT_HEIGHT
         width = max(1, min(width, MAX_WIDTH_BLOCKS))
 
     fidelity = _finite_float(args.get("fidelity", 0), 0.0)
@@ -748,6 +750,8 @@ def _parse_settings(args) -> dict:
     layers = max(1, min(layers, MAX_LAYERS))
     auto_crop = str(args.get("auto_crop", "")).lower() in ("1", "true", "on")
     auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
+    perceptual = str(args.get("perceptual", "1")).lower() in ("1", "true", "on")
+    auto_color = str(args.get("auto_color", "")).lower() in ("1", "true", "on")
     crop_rect = None
     try:
         vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
@@ -772,7 +776,7 @@ def _parse_settings(args) -> dict:
         "dither_strength": dither_strength, "edge_amount": edge_amount,
         "auto_crop": auto_crop,
         "auto_align": auto_align, "crop_offset": tuple(crop_offset), "crop_rect": crop_rect,
-        "layers": layers,
+        "layers": layers, "perceptual": perceptual, "auto_color": auto_color,
     }
 
 
@@ -820,6 +824,7 @@ def _settings_for_log(settings: dict) -> dict:
     return {
         "mode": settings["mode"], "height": settings["height"], "width": settings["width"],
         "layers": settings["layers"], "wood": settings["wood"], "colors": len(settings["colors"]),
+        "perceptual": int(settings["perceptual"]), "auto_color": int(settings["auto_color"]),
     }
 
 

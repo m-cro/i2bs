@@ -62,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layers", type=int, default=1, metavar="1-6", help="Shape and color modes: up to this many pattern layers per banner (default: 1). Extra layers are stacked only where they bring a banner closer to the image (its edges in shape mode, its average color in color mode); each costs another dye and loom step")
     parser.add_argument("--auto-crop", action="store_true", help="Trim thin frames/padding from the image")
     parser.add_argument("--auto-align", action="store_true", help="Line the banner grid up with the image: crop it to a whole number of source pixels per banner, and slide the grid up to half a banner to where edges (text especially) fall between banners")
+    parser.add_argument("--auto-color", action="store_true", help="White-balance the image and stretch its levels from black to white first, so what was white in the photo can use white banners")
+    parser.add_argument("--rgb-match", action="store_true", help="Match colors by plain RGB distance. By default a wrong tint counts for more than a wrong brightness, so whites and grays stay neutral instead of turning pink")
     parser.add_argument("--assets", type=str, default=None, metavar="JAR", help="Path to a Minecraft client jar (needed for shape and color modes); auto-detected from your Minecraft install (or $I2BS_JAR) if omitted")
     parser.add_argument("--preview", action="store_true", help="Also save a .preview.png of the finished wall, shelves and all (real banner and wood textures when a client jar is available, flat colors otherwise)")
     args = parser.parse_args(argv)
@@ -119,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         color_map=args.color_map if args.mode == "plain" else "nearest",
         dyes=args.colors,
         auto_crop=args.auto_crop, auto_align=args.auto_align,
+        auto_color=args.auto_color, perceptual=not args.rgb_match,
         max_layers=args.layers,
         pattern_alpha=pattern_alphas(textures) if textures is not None and args.mode == "color" else None,
         wood_faces=shelf_faces(textures, args.woods) if mixed else None,

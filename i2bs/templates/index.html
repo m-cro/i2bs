@@ -590,12 +590,12 @@
           </label>
         </legend>
         <div class="slider-row">
-          <span class="lbl">Width <b id="widthVal">32</b></span>
-          <input type="range" id="widthRange" min="1" max="300" value="32" aria-label="Width in blocks">
+          <span class="lbl">Width <b id="widthVal">64</b></span>
+          <input type="range" id="widthRange" min="1" max="300" value="64" aria-label="Width in blocks">
         </div>
         <div class="slider-row">
-          <span class="lbl">Height <b id="heightVal">32</b></span>
-          <input type="range" id="heightRange" min="1" max="160" value="32" aria-label="Height in blocks">
+          <span class="lbl">Height <b id="heightVal">64</b></span>
+          <input type="range" id="heightRange" min="1" max="160" value="64" aria-label="Height in blocks">
         </div>
       </fieldset>
 
@@ -608,6 +608,8 @@
       <fieldset class="divided">
         <label class="row"><input type="checkbox" id="autoCropCheck" checked> Auto-crop</label>
         <label class="row" style="margin-top:0.7rem;"><input type="checkbox" id="autoAlignCheck" checked> Auto-align</label>
+        <label class="row" style="margin-top:0.7rem;" title="White-balance the image and stretch it from black to white first, so what was white in the photo can use white banners"><input type="checkbox" id="autoColorCheck"> Auto color</label>
+        <label class="row" style="margin-top:0.7rem;" title="Match colors by how they look: a wrong tint counts for more than a wrong brightness, so whites and grays stay neutral instead of turning pink"><input type="checkbox" id="perceptualCheck" checked> Match by eye</label>
       </fieldset>
 
       <fieldset class="divided" id="layersField">
@@ -742,6 +744,8 @@ function currentSettings() {
     edge_priority: parseInt($('edgeRange').value, 10),
     auto_crop: $('autoCropCheck').checked,
     auto_align: $('autoAlignCheck').checked,
+    auto_color: $('autoColorCheck').checked,
+    perceptual: $('perceptualCheck').checked,
   };
 }
 
@@ -1097,7 +1101,7 @@ async function runPreview() {
   const params = new URLSearchParams({
     token: state.token, mode: s.mode, colors: s.colors, color_map: s.color_map, height: s.height, lock_aspect: s.lock_aspect ? '1' : '0',
     edge_priority: s.edge_priority, auto_crop: s.auto_crop ? '1' : '0',
-    auto_align: s.auto_align ? '1' : '0', fidelity: s.fidelity, layers: s.layers, wood: s.wood, woods: s.woods,
+    auto_align: s.auto_align ? '1' : '0', auto_color: s.auto_color ? '1' : '0', perceptual: s.perceptual ? '1' : '0', fidelity: s.fidelity, layers: s.layers, wood: s.wood, woods: s.woods,
   });
   if (!s.lock_aspect) params.set('width', s.width);
   if (state.cropRect) ['crop_l', 'crop_t', 'crop_r', 'crop_b'].forEach((k, i) => params.set(k, state.cropRect[i]));
@@ -1415,6 +1419,7 @@ onSlide('edgeRange', v => { $('edgeVal').textContent = edgeLabel(parseInt(v, 10)
 onSlide('heightRange', v => { $('heightVal').textContent = v; syncSize(); });
 onSlide('widthRange', v => { if (isLocked()) setLockedWidth(+v); else $('widthVal').textContent = v; });
 ['autoCropCheck', 'autoAlignCheck'].forEach(id => $(id).addEventListener('change', () => { syncSize(); schedulePreview(0); }));
+['autoColorCheck', 'perceptualCheck'].forEach(id => $(id).addEventListener('change', () => schedulePreview(0)));
 $('lockAspectCheck').addEventListener('change', () => { syncSize(); schedulePreview(0); });
 
 // ---- generate ----

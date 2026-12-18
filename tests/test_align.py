@@ -96,3 +96,41 @@ def test_too_wide_after_trimming_is_refused():
     with pytest.raises(image_map.GridTooWide) as exc:
         image_to_slot_grid(_framed(), 4, build_all_palette(), auto_crop=True, max_block_cols=9)
     assert exc.value.cols == 10
+
+
+def test_match_by_eye_keeps_an_off_white_neutral():
+    # (205, 190, 180) is a shade nearer pink than light gray in plain RGB distance
+    from i2bs.palette import build_custom_palette
+    img = Image.new("RGB", (30, 20), (205, 190, 180))
+    pal = build_custom_palette(("white", "light_gray", "pink"))
+    rgb = image_to_slot_grid(img, 1, pal, perceptual=False)
+    eye = image_to_slot_grid(img, 1, pal, perceptual=True)
+    assert {e.base_color for row in rgb.entries for e in row} == {"pink"}
+    assert {e.base_color for row in eye.entries for e in row} == {"light_gray"}
+
+
+def test_perceptual_space_is_a_weighted_rotation():
+    from i2bs.image_map import CHROMA_WEIGHT, _PERCEPTUAL
+    a, b = np.array([200.0, 190.0, 180.0]), np.array([160.0, 160.0, 160.0])  # differ in lightness and tint
+    gray = np.ones(3) / np.sqrt(3)
+    d = a - b
+    light = d @ gray
+    chroma2 = d @ d - light ** 2
+    assert np.isclose(((_PERCEPTUAL @ d) ** 2).sum(), light ** 2 + CHROMA_WEIGHT ** 2 * chroma2)
+
+
+def test_auto_color_leaves_a_full_range_neutral_graphic_alone():
+    from i2bs.image_map import _auto_color
+    arr = np.zeros((40, 60, 3), dtype=np.uint8)
+    arr[:, 20:40] = 255
+    arr[:, 40:] = (200, 30, 40)
+    img = Image.fromarray(arr)
+    assert _auto_color(img) is img
+
+
+def test_auto_color_whitens_a_dim_warm_white():
+    from i2bs.image_map import _auto_color
+    arr = np.full((40, 60, 3), (175, 161, 148), dtype=np.uint8)  # a white wall, as photographed
+    arr[:10] = (20, 18, 16)
+    out = np.asarray(_auto_color(Image.fromarray(arr)), dtype=float)[30, 30]
+    assert out.min() > 220 and out.max() - out.min() < 8
