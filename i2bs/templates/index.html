@@ -651,7 +651,7 @@ const MAX_UPLOAD = {{ max_upload|tojson }};
 let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null,
               imageSize: null, grid: null };  // grid: the last preview's {cols, rows, box} (see SlotGrid.grid_box)
 let previewTimer = null, previewSeq = 0, previewAbort = null;
-let previewBusy = false, previewAgain = false;  // one preview request at a time (see runPreview)
+let previewBusy = false;  // a preview request is out
 
 const show = (el, visible) => el.classList.toggle('hidden', !visible);
 const currentMode = () => document.querySelector('input[name=mode]:checked').value;
@@ -894,7 +894,7 @@ function showPreviewBusy(on) {
 
 function resetToEmptyState() {
   uploadSeq++; setOriginalImage(null);
-  clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++; previewAgain = false;
+  clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++; previewBusy = false;
   state.token = null; state.suggestedWood = null; state.cropRect = null; state.cropBox = null; state.exceedsStructureLimit = false;
   state.imageSize = null; state.grid = null; syncSize();
   show($('changeImageBtn'), false); fileInput.value = '';
@@ -1070,6 +1070,10 @@ function paintQuality(err) {
 
 async function runPreview() {
   const mySeq = ++previewSeq;
+  // A preview still being made is out of date: drop it. The server stops making it as
+  // soon as this newer request for the same image arrives.
+  if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+  previewBusy = false;
   if (needsColors()) {  // nothing to match against; don't bother the server
     showPreviewBusy(false); $('previewStatus').textContent = '';
     $('previewError').textContent = isMixedWood() && !selectedWoods().length
@@ -1078,13 +1082,10 @@ async function runPreview() {
     show($('previewError'), true);
     return;
   }
-  // While a preview is still being made, don't start another (the server would make
-  // both): ask again once it's back, with whatever the settings are by then.
-  if (previewBusy) { previewAgain = true; return; }
+  const abort = previewAbort = new AbortController();
   previewBusy = true;
   const t0 = performance.now();
   const timing = { event: 'preview', token: state.token };
-  previewAbort = new AbortController();
   const s = currentSettings();
   $('heightVal').textContent = s.height;
   if (!s.lock_aspect) $('widthVal').textContent = s.width;
@@ -1101,7 +1102,7 @@ async function runPreview() {
   if (!s.lock_aspect) params.set('width', s.width);
   if (state.cropRect) ['crop_l', 'crop_t', 'crop_r', 'crop_b'].forEach((k, i) => params.set(k, state.cropRect[i]));
   try {
-    const data = await api('/api/preview?' + params.toString(), { signal: previewAbort.signal }, timing);
+    const data = await api('/api/preview?' + params.toString(), { signal: abort.signal }, timing);
     if (mySeq !== previewSeq) return;
     if (s.lock_aspect) { $('widthRange').value = data.block_cols; $('widthVal').textContent = data.block_cols; }
     // What the grid was sized from: lockedWidth() reuses it while nothing that changes it has.
@@ -1135,9 +1136,7 @@ async function runPreview() {
     $('previewError').textContent = err.message; show($('previewError'), true);
     $('previewStatus').textContent = ''; $('previewImg').classList.remove('stale');
   } finally {
-    previewBusy = false;
-    if (mySeq === previewSeq) showPreviewBusy(false);
-    if (previewAgain) { previewAgain = false; if (state.token) runPreview(); }
+    if (mySeq === previewSeq) { previewBusy = false; showPreviewBusy(false); }
   }
 }
 

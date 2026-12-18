@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Big shape-matched previews are several times faster. At the largest size (203 x 160 blocks) a preview's matching took 9.5 s with one pattern layer and 25 s with six; it now takes 2 s and 7 s, with the same results (apart from exact ties, which can pick a different but identical-looking banner).
+  - Each banner is now matched by an exact search that rules out most of the 10,000 candidates from a 16-number summary of each, instead of comparing every slot with every banner in full.
+  - Layer stacking tries each slot's best starting banners in one C call, with its inner loops vectorized (and built for AVX2/FMA where the CPU has it), and the first layer's sums partly worked out once per banner.
+  - Stacked banners are kept between previews instead of being drawn again each time.
+  - The image is resampled onto the banner grid once per preview, shared by the grid alignment and the matching, and kept as 8-bit: at the largest size the float copies took about 700 MB.
+- A preview that's replaced by a newer one (a setting changed while it was being made) now stops. The page used to wait for the old one to finish before asking for the new one, and the server finished it anyway; now the page drops it at once, and the server stops it within a moment and starts the new one.
 - With Lock ratio on, the Width slider works too: dragging it sets the height whose width is closest, and the width follows the height slider as it moves (it used to be disabled, and update only once the preview came back). Both sliders stop at the largest size that fits the 300-block width limit, so Height can no longer be set to a size the server refuses; with Lock ratio off they go to their own limits (160 and 300).
 - Sliders and the crop window no longer ask for a preview while they're being dragged, unless they rest there for 0.75 s; letting go asks after 0.2 s (it was 0.12-0.35 s after every move).
 - With Auto-crop on, the crop window snaps to the build's shelves: it moves and resizes by whole shelves, and Height (and Width) change to the number of shelves inside it. The shelves keep their size, so a crop takes whole shelves off the build.

@@ -454,3 +454,64 @@ def test_client_timings_ignored_when_log_off(client, caplog, monkeypatch):
     res = client.post("/api/metrics", json={"events": [{"event": "page", "ttfb_ms": 1}]})
     assert res.status_code == 204 and _activity(caplog) == []
 
+
+
+def test_a_newer_preview_replaces_one_still_being_made():
+    import threading, time
+    got = {}
+    with web._latest_preview("tok") as first_superseded:
+        assert not first_superseded()
+
+        def second():
+            with web._latest_preview("tok") as superseded:
+                got["second"] = superseded()
+        t = threading.Thread(target=second)
+        t.start()
+        for _ in range(200):
+            if first_superseded():
+                break
+            time.sleep(0.01)
+        assert first_superseded()
+        time.sleep(0.05)
+        assert "second" not in got  # waits for the first to stop
+    t.join(2)
+    assert got == {"second": False}
+    assert web._preview_running == {} and web._preview_newest == {}
+
+
+def test_preview_superseded_while_waiting_gives_up(client):
+    import threading, time
+    results = []
+    with web._latest_preview("tok"):
+        def newer():
+            try:
+                with web._latest_preview("tok"):
+                    results.append("ran")
+            except web.Cancelled:
+                results.append("cancelled")
+        a = threading.Thread(target=newer)
+        a.start()
+        time.sleep(0.05)
+        b = threading.Thread(target=newer)  # newer still: the waiting one gives up
+        b.start()
+        a.join(2)
+        assert results == ["cancelled"]
+    b.join(2)
+    assert results == ["cancelled", "ran"]
+
+
+def test_cancelled_preview_answers_409(client, monkeypatch):
+    token = _upload(client)
+
+    def cancelled_grid(image, settings, cancelled=None):
+        raise web.Cancelled
+    monkeypatch.setattr(web, "_make_grid", cancelled_grid)
+    res = client.get(f"/api/preview?token={token}&mode=plain&height=4")
+    assert res.status_code == 409
+
+
+def test_image_to_slot_grid_stops_when_cancelled():
+    from i2bs.image_map import Cancelled, image_to_slot_grid
+    from i2bs.palette import build_all_palette
+    with pytest.raises(Cancelled):
+        image_to_slot_grid(Image.new("RGB", (60, 40)), 4, build_all_palette(), cancelled=lambda: True)

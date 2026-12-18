@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -35,6 +36,15 @@ except ImportError:  # pragma: no cover - pure-Python fallback if extension not 
     _native = None
 
 SLOTS_PER_BLOCK_WIDTH = 3
+
+
+class Cancelled(Exception):
+    """The caller's `cancelled()` said the result is no longer wanted."""
+
+
+def _check(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise Cancelled
 
 
 class GridTooWide(ValueError):
@@ -210,36 +220,56 @@ def _phase_offsets(size: int, cells: int) -> list[int]:
     return sorted({round(f * cell) for f in _PHASE_FRACTIONS})
 
 
-def _grid_patches(image: Image.Image, cols: int, rows: int, edge_amount: float, slots: np.ndarray | None = None):
-    """(n, PATCH_H*PATCH_W*3) float32 patches of the image resampled onto the slot grid,
-    the way _shape_grid sees them; only `slots` (flat slot indices) when given."""
-    size = (cols * PATCH_W, rows * PATCH_H)
-    edge_amount = max(0.0, min(1.0, edge_amount))
+class _Resampled:
+    """The image resampled onto the slot grid, PATCH_W x PATCH_H pixels per slot, the way
+    shape mode sees it: kept as 8-bit (one array per filter in use) and handed out as
+    float32 patches a few at a time. Held as float, the whole thing ran to 700 MB at the
+    largest builds."""
 
-    def gather(filt):
-        a = np.asarray(image.resize(size, filt)).reshape(rows, PATCH_H, cols, PATCH_W, 3)
-        a = a.transpose(0, 2, 1, 3, 4).reshape(rows * cols, -1)
-        return (a if slots is None else a[slots]).astype(np.float32)
+    def __init__(self, image: Image.Image, cols: int, rows: int, edge_amount: float):
+        self.cols, self.rows = cols, rows
+        self.edge_amount = e = max(0.0, min(1.0, edge_amount))
+        size = (cols * PATCH_W, rows * PATCH_H)
+        self.color = np.asarray(image.resize(size, _COLOR_FILTER)) if e < 1 else None
+        self.edge = np.asarray(image.resize(size, _EDGE_FILTER)) if e > 0 else None
 
-    out = gather(_COLOR_FILTER) if edge_amount < 1 else 0
-    if edge_amount > 0:
-        out = out * (1 - edge_amount) + gather(_EDGE_FILTER) * edge_amount
-    return out
+    def _blend(self, pick) -> np.ndarray:
+        e = self.edge_amount
+        if self.edge is None:
+            return pick(self.color).astype(np.float32)
+        if self.color is None:
+            return pick(self.edge).astype(np.float32)
+        return pick(self.color).astype(np.float32) * (1 - e) + pick(self.edge).astype(np.float32) * e
+
+    def rows_patches(self, r0: int, r1: int) -> np.ndarray:
+        """((r1 - r0) * cols, PATCH_H*PATCH_W*3) float32: slot rows r0..r1-1, row by row."""
+        def pick(a):
+            band = a[r0 * PATCH_H:r1 * PATCH_H].reshape(r1 - r0, PATCH_H, self.cols, PATCH_W, 3)
+            return band.transpose(0, 2, 1, 3, 4).reshape((r1 - r0) * self.cols, -1)
+        return np.ascontiguousarray(self._blend(pick))
+
+    def slot_patches(self, slots: np.ndarray) -> np.ndarray:
+        """(len(slots), PATCH_H*PATCH_W*3) float32 for the given flat slot indices."""
+        r, c = np.divmod(slots, self.cols)
+
+        def pick(a):
+            return a.reshape(self.rows, PATCH_H, self.cols, PATCH_W, 3)[r, :, c].reshape(len(slots), -1)
+        return np.ascontiguousarray(self._blend(pick))
 
 
-def _edge_slots(image: Image.Image, cols: int, rows: int, edge_amount: float) -> np.ndarray:
+def _edge_slots(res: _Resampled) -> np.ndarray:
     """Flat indices of the banners with the sharpest edges (at most _PHASE_SAMPLE), plus
     their neighbors (an edge can slide into a neighbor when the grid moves).
 
     Sharpest, not just busiest: a misplaced grid shows on hard edges -- text, logos,
     outlines -- while a photo's soft texture looks much the same at any offset, and
     scoring on it only adds noise to the choice."""
+    rows, cols = res.rows, res.cols
     strength = np.zeros(rows * cols, dtype=np.float32)
     band = max(1, 4096 // max(1, cols))  # rows at a time, so huge builds stay small in memory
     for r0 in range(0, rows, band):
         r1 = min(rows, r0 + band)
-        sub = image.crop((0, round(r0 * image.height / rows), image.width, round(r1 * image.height / rows)))
-        p = _grid_patches(sub, cols, r1 - r0, edge_amount).reshape(-1, PATCH_H, PATCH_W, 3)
+        p = res.rows_patches(r0, r1).reshape(-1, PATCH_H, PATCH_W, 3)
         dx = np.abs(np.diff(p, axis=2)).sum(axis=3).max(axis=(1, 2))
         dy = np.abs(np.diff(p, axis=1)).sum(axis=3).max(axis=(1, 2))
         strength[r0 * cols:r1 * cols] = np.maximum(dx, dy)
@@ -281,7 +311,7 @@ def _best_phase(image: Image.Image, cols: int, rows: int, score) -> tuple[int, i
     return best if best_score < base * (1 - _PHASE_MIN_GAIN) else (0, 0)
 
 
-def _shape_phase_score(bank: ShapeBank, cols: int, rows: int, edge_amount: float, slots: np.ndarray, image: Image.Image):
+def _shape_phase_score(bank: ShapeBank, edge_amount: float, slots: np.ndarray, image: Image.Image, res: _Resampled):
     """Shape mode's offset score: the summed squared error of each sampled banner's best match.
 
     Matching against the whole bank for every offset would cost as much as the build
@@ -289,20 +319,24 @@ def _shape_phase_score(bank: ShapeBank, cols: int, rows: int, edge_amount: float
     banners for each sampled slot, pooled. A shift under one banner changes which of
     these fits best, but rarely brings in a banner from outside them."""
     cand = bank.patches
-    src0 = _grid_patches(image, cols, rows, edge_amount, slots)
+    cols, rows = res.cols, res.rows
+    src0 = res.slot_patches(slots)
     k = min(_PHASE_SHORTLIST, len(cand))
     cand_sq_all = np.einsum("nd,nd->n", cand, cand)
-    pool = []
-    for lo in range(0, len(src0), 512):
-        d = cand_sq_all[None, :] - 2.0 * (src0[lo:lo + 512] @ cand.T)
-        pool.append(np.argpartition(d, k - 1, axis=1)[:, :k].reshape(-1))
-    keep = np.unique(np.concatenate(pool))
+    if _native is not None and hasattr(_native, "nearest_pruned_f32"):
+        keep = np.unique(_nearest_banners(_bank_index(bank), src0, k)[0])
+    else:
+        pool = []
+        for lo in range(0, len(src0), 512):
+            d = cand_sq_all[None, :] - 2.0 * (src0[lo:lo + 512] @ cand.T)
+            pool.append(np.argpartition(d, k - 1, axis=1)[:, :k].reshape(-1))
+        keep = np.unique(np.concatenate(pool))
     cand = np.ascontiguousarray(cand[keep])
     cand_sq = cand_sq_all[keep]
     cand_T = np.ascontiguousarray(cand.T)
 
     def score(img: Image.Image) -> float:
-        src = src0 if img is image else _grid_patches(img, cols, rows, edge_amount, slots)
+        src = src0 if img is image else _Resampled(img, cols, rows, edge_amount).slot_patches(slots)
         total = 0.0
         for lo in range(0, len(src), 512):
             s = src[lo:lo + 512]
@@ -342,6 +376,7 @@ _phase_cache_lock = threading.Lock()
 
 def _grid_phase(
     image: Image.Image, cols: int, rows: int, edge_amount: float, shape_bank: ShapeBank | None,
+    cancelled: Callable[[], bool] | None = None, res: _Resampled | None = None,
 ) -> tuple[int, int]:
     """The (ox, oy) pixel shift that lines the slot grid up best with the image (see
     _best_phase), cached: the web UI asks again for every preview, and settings like
@@ -355,10 +390,17 @@ def _grid_phase(
             _phase_cache.move_to_end(key)
             return _phase_cache[key]
     if shape_bank is not None:
-        slots = _edge_slots(image, cols, rows, edge_amount)
-        score = _shape_phase_score(shape_bank, cols, rows, edge_amount, slots, image) if len(slots) else None
+        res = res or _Resampled(image, cols, rows, edge_amount)
+        slots = _edge_slots(res)
+        score = _shape_phase_score(shape_bank, edge_amount, slots, image, res) if len(slots) else None
     else:
         score = _flat_phase_score(cols, rows, edge_amount)
+    if score and cancelled is not None:
+        inner = score
+
+        def score(img):
+            _check(cancelled)
+            return inner(img)
     phase = _best_phase(image, cols, rows, score) if score else (0, 0)
     with _phase_cache_lock:
         _phase_cache[key] = phase
@@ -570,6 +612,7 @@ def image_to_slot_grid(
     pattern_alpha: dict[str, np.ndarray] | None = None,
     dyes: tuple[str, ...] | None = None,
     max_block_cols: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> SlotGrid:
     """`color_map` ("nearest" or "scale", flat palettes only): "nearest" snaps each
     pixel to the closest palette color; "scale" stretches the image's brightness
@@ -599,6 +642,9 @@ def image_to_slot_grid(
 
     `max_block_cols` raises GridTooWide if the grid would be wider (auto-crop sizes the
     grid after trimming, so a caller's own estimate can come out a little low).
+
+    `cancelled`, if given, is asked now and then during the slow parts; once it says
+    True, the work stops by raising Cancelled.
 
     `wood_faces` (wood name -> shelf_face) turns on mixed wood: each block gets
     whichever of those woods best matches the image where its frame shows
@@ -642,11 +688,14 @@ def image_to_slot_grid(
         crop_slack = (slack[0] / full_w, slack[1] / full_h)
     if dyes is not None and shape_bank is not None:
         shape_bank = restrict_bank(shape_bank, dyes)
+    # Shape mode's resampled image, shared by the grid alignment and the matching.
+    res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount) if shape_bank is not None else None
     if auto_align:
         # Slide the grid a fraction of a banner to where the image's edges fit it best.
-        ox, oy = _grid_phase(rgb_image, slot_cols, block_rows, edge_amount, shape_bank)
+        ox, oy = _grid_phase(rgb_image, slot_cols, block_rows, edge_amount, shape_bank, cancelled, res)
         if ox or oy:
             rgb_image = _shift_image(rgb_image, ox, oy)
+            res = _Resampled(rgb_image, slot_cols, block_rows, edge_amount) if shape_bank is not None else None
             box = (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
     grid_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
     box = (max(0, box[0]), max(0, box[1]), min(full_w, box[2]), min(full_h, box[3]))
@@ -657,7 +706,7 @@ def image_to_slot_grid(
     allowed = np.array([dyes is None or n in dyes for n in DYE_COLORS])
     if shape_bank is not None:
         grid = _shape_grid(
-            rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers, allowed,
+            res, shape_bank, block_cols, block_rows, slot_cols, max_layers, allowed, cancelled,
         )
         grid.crop_box, grid.crop_slack, grid.grid_box, grid.size_aspect = crop_box, crop_slack, grid_box, size_aspect
         grid.mean_error = wall_error(grid.shape_tiles, rgb_image)
@@ -665,6 +714,7 @@ def image_to_slot_grid(
             grid.woods = _pick_woods(rgb_image, block_cols, block_rows, wood_faces)
         return grid
 
+    _check(cancelled)
     if dyes is not None:
         palette = restrict_palette(palette, dyes)
     if not palette:
@@ -1028,9 +1078,168 @@ class _AverageLayers:
         return np.asarray(self.entry(start, added)[0].rgb, dtype=np.float64)
 
 
+# Stacked banners shape mode has made, with their tiles: previews of the same image ask for
+# the same ones again and again, and compositing them is slow next to looking them up.
+_stacked_cache: OrderedDict[tuple, tuple[PaletteEntry, np.ndarray]] = OrderedDict()
+_stacked_cache_lock = threading.Lock()
+_STACKED_CACHE_SIZE = 50000  # ~30 MB
+
+
+def _stacked_banner(base_color: str, layers: tuple, pattern_alpha: dict) -> tuple[PaletteEntry, np.ndarray]:
+    key = (id(pattern_alpha), base_color, layers)
+    with _stacked_cache_lock:
+        hit = _stacked_cache.get(key)
+        if hit is not None:
+            _stacked_cache.move_to_end(key)
+            return hit
+    entry = PaletteEntry(
+        rgb=(0, 0, 0), base_color=base_color,
+        pattern=layers[0][0], pattern_color=layers[0][1], more_layers=layers[1:],
+    )
+    tile = flat_tile(entry, pattern_alpha)
+    rgb = tuple(int(v) for v in tile.reshape(-1, 3).mean(axis=0).round())
+    made = (PaletteEntry(**{**entry.__dict__, "rgb": rgb}), tile)
+    with _stacked_cache_lock:
+        _stacked_cache[key] = made
+        while len(_stacked_cache) > _STACKED_CACHE_SIZE:
+            _stacked_cache.popitem(last=False)
+    return made
+
+
+_bank_sums_cache: OrderedDict[tuple, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+_bank_sums_lock = threading.Lock()
+
+
+def _bank_layer_sums(cand: np.ndarray, alphas: np.ndarray) -> np.ndarray:
+    """(N, K, 8) float32: for each bank banner C (cand: (N, px*3)) and pattern coverage a
+    (alphas: (K, px)), sum a*C (per channel), sum a*|C|^2, sum a^2*C, sum a^2*|C|^2 -- the
+    banner's own part of the first layer round's sums (see stack_best_start). Kept for the
+    last few banks: about 14 MB for the full one."""
+    key = (id(cand), cand.shape, hashlib.blake2b(np.ascontiguousarray(alphas).data, digest_size=8).digest())
+    with _bank_sums_lock:
+        hit = _bank_sums_cache.get(key)
+        if hit is not None and hit[0] is cand:
+            _bank_sums_cache.move_to_end(key)
+            return hit[1]
+    n, K = len(cand), len(alphas)
+    C = cand.reshape(n, -1, 3).astype(np.float64)
+    a = alphas.astype(np.float64)
+    a2 = a ** 2
+    CC = (C ** 2).sum(axis=2)                                         # (n, px)
+    Ct = C.transpose(0, 2, 1)                                         # (n, 3, px)
+    out = np.empty((n, K, 8), dtype=np.float32)
+    out[:, :, 0:3] = (Ct @ a.T).transpose(0, 2, 1)
+    out[:, :, 3] = CC @ a.T
+    out[:, :, 4:7] = (Ct @ a2.T).transpose(0, 2, 1)
+    out[:, :, 7] = CC @ a2.T
+    with _bank_sums_lock:
+        _bank_sums_cache[key] = (cand, out)  # holding cand keeps its id from being reused
+        while len(_bank_sums_cache) > 4:
+            _bank_sums_cache.popitem(last=False)
+    return out
+
+
+def _best_stacks(
+    src: np.ndarray, cand: np.ndarray, starts: np.ndarray, start_layers: np.ndarray, start_used: np.ndarray,
+    layer_alphas: np.ndarray, max_layers: int, allowed: np.ndarray | None,
+) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
+    """Shape mode's layer stacking: for each slot (src: (n, D) patches), stack layers onto
+    each of its banners `starts` ((n, m) bank indices) with _stack_layers and keep the one
+    that ends closest. Returns (which start, (n,); the layers added to it, per slot)."""
+    n, m = starts.shape
+    px = PATCH_H * PATCH_W
+    if _native is not None and hasattr(_native, "stack_best_start"):
+        K = len(layer_alphas)
+        pick = np.empty(n, dtype=np.int64)
+        out_k = np.empty((n, max_layers), dtype=np.int32)
+        out_c = np.empty((n, max_layers), dtype=np.int32)
+        out_len = np.empty(n, dtype=np.int32)
+        out_err = np.empty(n, dtype=np.float64)
+        _native.stack_best_start(
+            np.ascontiguousarray(src, dtype=np.float32), np.ascontiguousarray(cand, dtype=np.float32), starts,
+            np.ascontiguousarray(start_layers, dtype=np.int64), np.ascontiguousarray(start_used, dtype=np.uint8),
+            np.ascontiguousarray(layer_alphas, dtype=np.float64),
+            np.ascontiguousarray(list(DYE_COLORS.values()), dtype=np.float64),
+            np.ones(16, dtype=np.uint8) if allowed is None else np.ascontiguousarray(allowed, dtype=np.uint8),
+            n, len(cand), px, K, m, max_layers, max_layers, _LAYER_MIN_RATIO, _LAYER_MIN_GAIN,
+            pick, out_k, out_c, out_len, out_err, _bank_layer_sums(cand, layer_alphas),
+        )
+        return pick, [list(zip(out_k[i, :out_len[i]].tolist(), out_c[i, :out_len[i]].tolist())) for i in range(n)]
+    target = np.repeat(src.reshape(n, -1, 3), m, axis=0)
+    budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
+    used = start_used[starts.reshape(-1)].copy()
+    final, added = _stack_layers(target, cand[starts.reshape(-1)].reshape(len(target), -1, 3),
+                                 layer_alphas, budget, used, allowed)
+    pick = ((target - final) ** 2).sum(axis=(1, 2)).reshape(n, m).argmin(axis=1)
+    return pick, [added[i * m + pick[i]] for i in range(n)]
+
+
+# The exact pruned banner search (_native.nearest_pruned_f32) describes every banner by
+# this many principal components of the bank; see the C kernel for how they bound distances.
+_PRUNE_DIMS = 16
+_bank_index_lock = threading.Lock()
+
+
+@dataclass
+class _BankIndex:
+    patches: np.ndarray   # (N, D) float32, bank order
+    mu: np.ndarray        # (D,) float64
+    basis: np.ndarray     # (_PRUNE_DIMS, D) float64, orthonormal rows
+    proj: np.ndarray      # (N, _PRUNE_DIMS) float32, sorted by component 0
+    r4: np.ndarray        # (N,) float32: length beyond the first 4 components, sorted
+    r16: np.ndarray       # (N,) float32: beyond all of them, sorted
+    order: np.ndarray     # (N,) int64: sorted position -> bank index
+
+
+def _bank_index(bank: ShapeBank) -> _BankIndex:
+    """Built once per bank (and kept on it): a few hundred ms for the full bank."""
+    index = bank.__dict__.get("_prune_index")
+    if index is not None:
+        return index
+    with _bank_index_lock:
+        index = bank.__dict__.get("_prune_index")
+        if index is None:
+            patches = np.ascontiguousarray(bank.patches, dtype=np.float32)
+            x = patches.astype(np.float64)
+            mu = x.mean(axis=0)
+            x -= mu
+            _, vecs = np.linalg.eigh(x.T @ x)
+            basis = np.ascontiguousarray(vecs[:, ::-1][:, :_PRUNE_DIMS].T)
+            proj = x @ basis.T
+            n2 = np.einsum("nd,nd->n", x, x)
+            r4 = np.sqrt(np.maximum(n2 - (proj[:, :4] ** 2).sum(axis=1), 0.0))
+            r16 = np.sqrt(np.maximum(n2 - (proj ** 2).sum(axis=1), 0.0))
+            order = np.argsort(proj[:, 0], kind="stable").astype(np.int64)
+            index = _BankIndex(
+                patches=patches, mu=mu, basis=basis,
+                proj=np.ascontiguousarray(proj[order], dtype=np.float32),
+                r4=np.ascontiguousarray(r4[order], dtype=np.float32),
+                r16=np.ascontiguousarray(r16[order], dtype=np.float32), order=order,
+            )
+            bank.__dict__["_prune_index"] = index
+    return index
+
+
+def _nearest_banners(index: _BankIndex, src: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
+    """The m banners nearest each source patch (src: (S, D) float32), nearest first, and
+    their squared distances: exactly what argmin / argpartition over the full distance
+    matrix gives (ties to the lower index), without computing most of it."""
+    src = np.ascontiguousarray(src, dtype=np.float32)
+    S, D = src.shape
+    N = len(index.patches)
+    out_idx = np.empty((S, m), dtype=np.int64)
+    out_val = np.empty((S, m), dtype=np.float64)
+    _native.nearest_pruned_f32(
+        src, S, index.patches, N, D, index.mu, index.basis, index.proj, index.r4, index.r16,
+        index.order, m, out_idx, out_val,
+    )
+    return out_idx, out_val
+
+
 def _shape_grid(
-    rgb_image: Image.Image, bank: ShapeBank, block_cols: int, block_rows: int, slot_cols: int,
-    edge_amount: float, max_layers: int = 1, allowed: np.ndarray | None = None,
+    res: _Resampled, bank: ShapeBank, block_cols: int, block_rows: int, slot_cols: int,
+    max_layers: int = 1, allowed: np.ndarray | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> SlotGrid:
     """Match each slot's patch of the source image to the banner that looks most like it.
 
@@ -1040,8 +1249,6 @@ def _shape_grid(
     on a letter boundary, a stripe along a line) beats one that merely
     averages to the right color.
     """
-    size = (slot_cols * PATCH_W, block_rows * PATCH_H)
-    big = _resize_blended(rgb_image, size, edge_amount).astype(np.float32)
     cand, tiles = bank.patches, bank.tiles
     cand_sq = np.einsum("nd,nd->n", cand, cand)
 
@@ -1052,8 +1259,7 @@ def _shape_grid(
             bank.pattern_alpha[n].reshape(TILE_H, 2, TILE_W, 2).mean(axis=(1, 3)).reshape(-1) for n in layer_names
         ])
         dye_names = list(DYE_COLORS)
-        stacked: dict[tuple, tuple[PaletteEntry, np.ndarray]] = {}
-        start_layers = np.array([len(e.layers) for e in bank.entries])
+        start_layers = np.array([len(e.layers) for e in bank.entries], dtype=np.int64)
         layer_index = {n: i for i, n in enumerate(layer_names)}
         start_used = np.zeros((len(bank.entries), len(layer_names)), dtype=bool)
         for i, e in enumerate(bank.entries):
@@ -1063,59 +1269,57 @@ def _shape_grid(
     entries: list[list[PaletteEntry]] = []
     tile_rows: list[np.ndarray] = []
 
-    # One band of slots (a single row) at a time keeps the (slots x candidates)
-    # distance matrix small even for big builds.
     idx_grid = np.empty((block_rows, slot_cols), dtype=np.int64)
-    arange = np.arange(slot_cols)
-    cand_T = np.ascontiguousarray(cand.T)
     m_starts = min(_LAYER_STARTS, len(cand)) if extra else 1
-    row_topk = np.empty((slot_cols, m_starts), dtype=np.int64) if extra else None
-    row_best_val = np.empty(slot_cols, dtype=np.float64) if extra else None
+    index = _bank_index(bank) if _native is not None and hasattr(_native, "nearest_pruned_f32") else None
+    # Rows are matched a band at a time: the exact pruned search (_nearest_banners) a few
+    # thousand slots per call, the matrix product one row at a time (that keeps its
+    # slots x candidates distance matrix small even for big builds).
+    band_rows = max(1, 4096 // slot_cols) if index is not None else 1
+    cand_T = np.ascontiguousarray(cand.T) if index is None else None
     for r in range(block_rows):
-        band = big[r * PATCH_H:(r + 1) * PATCH_H]
-        src = band.reshape(PATCH_H, slot_cols, PATCH_W, 3).transpose(1, 0, 2, 3).reshape(slot_cols, -1)
-        d = np.einsum("nd,nd->n", src, src)[:, None] + cand_sq[None, :] - 2.0 * (src @ cand_T)
-        if extra and _native is not None:
-            best = np.empty(slot_cols, dtype=np.int64)
-            _native.top_k_min_f32(np.ascontiguousarray(d, dtype=np.float32), slot_cols, len(cand), m_starts, row_topk, best, row_best_val)
+        _check(cancelled)
+        if r % band_rows == 0:
+            r1 = min(block_rows, r + band_rows)
+            band_src = res.rows_patches(r, r1)
+            if index is not None:
+                band_topk, band_vals = _nearest_banners(index, band_src, m_starts)
+        off = (r % band_rows) * slot_cols
+        src = band_src[off:off + slot_cols]
+        if index is not None:
+            row_topk = band_topk[off:off + slot_cols]           # nearest first
+            best, best_val = row_topk[:, 0], band_vals[off:off + slot_cols, 0]
         else:
+            d = np.einsum("nd,nd->n", src, src)[:, None] + cand_sq[None, :] - 2.0 * (src @ cand_T)
             best = d.argmin(axis=1)
+            best_val = d[np.arange(slot_cols), best]
+            row_topk = np.argpartition(d, m_starts - 1, axis=1)[:, :m_starts] if extra else None
         idx_grid[r] = best
         row_entries = [bank.entries[i] for i in best]
         row_tiles = tiles[best].copy()
         if extra:
             # banners already this close can't gain a layer worth its dye (see _stack_layers)
-            todo = (row_best_val if _native is not None else d[arange, best]) > _LAYER_MIN_GAIN * PATCH_H * PATCH_W
+            todo = best_val > _LAYER_MIN_GAIN * PATCH_H * PATCH_W
             slots = np.flatnonzero(todo)
             if len(slots):
-                starts = row_topk[slots] if _native is not None else np.argpartition(d[slots], m_starts - 1, axis=1)[:, :m_starts]        # (n, m) candidate indices
-                m = m_starts
-                target = np.repeat(src[slots].reshape(len(slots), -1, 3), m, axis=0)
-                budget = max_layers - start_layers[starts.reshape(-1)]  # a plain start can take a full stack
-                used = start_used[starts.reshape(-1)].copy()
-                final, added = _stack_layers(target, cand[starts.reshape(-1)].reshape(len(target), -1, 3),
-                                             layer_alphas, budget, used, allowed)
-                pick = ((target - final) ** 2).sum(axis=(1, 2)).reshape(len(slots), m).argmin(axis=1)
-                for i, s in enumerate(slots):
-                    layers = added[i * m + pick[i]]
-                    if not layers:
-                        continue
+                starts = np.ascontiguousarray(row_topk[slots])  # (n, m) candidate indices
+                pick, added = _best_stacks(
+                    src[slots], cand, starts, start_layers, start_used, layer_alphas, max_layers, allowed,
+                )
+                made = [i for i in range(len(slots)) if added[i]]
+                stacks = []
+                for i in made:
                     base = bank.entries[starts[i, pick[i]]]
-                    all_layers = base.layers + [(layer_names[k], dye_names[c]) for k, c in layers]
-                    key = (base.base_color, tuple(all_layers))
-                    if key not in stacked:
-                        entry = PaletteEntry(
-                            rgb=(0, 0, 0), base_color=base.base_color,
-                            pattern=all_layers[0][0], pattern_color=all_layers[0][1], more_layers=tuple(all_layers[1:]),
-                        )
-                        tile = flat_tile(entry, bank.pattern_alpha)
-                        rgb = tuple(int(v) for v in tile.reshape(-1, 3).mean(axis=0).round())
-                        stacked[key] = (PaletteEntry(**{**entry.__dict__, "rgb": rgb}), tile)
-                    # The search works at tile resolution; keep the stack only if the real banner
+                    all_layers = base.layers + [(layer_names[k], dye_names[c]) for k, c in added[i]]
+                    stacks.append(_stacked_banner(base.base_color, tuple(all_layers), bank.pattern_alpha))
+                if made:
+                    # The search works at tile resolution; keep a stack only if the real banner
                     # (composited at full resolution) beats the plain best match by a real margin.
-                    real = float(((src[s] - stacked[key][1].reshape(-1).astype(np.float32)) ** 2).sum())
-                    if real < d[s, best[s]] - _LAYER_MIN_GAIN * PATCH_H * PATCH_W:
-                        row_entries[s], row_tiles[s] = stacked[key]
+                    ss = slots[made]
+                    real_tiles = np.stack([t for _, t in stacks])
+                    real = ((src[ss] - real_tiles.reshape(len(ss), -1).astype(np.float32)) ** 2).sum(axis=1)
+                    for j in np.flatnonzero(real < best_val[ss] - _LAYER_MIN_GAIN * PATCH_H * PATCH_W):
+                        row_entries[ss[j]], row_tiles[ss[j]] = stacks[j]
         entries.append(row_entries)
         tile_rows.append(row_tiles)
     return SlotGrid(

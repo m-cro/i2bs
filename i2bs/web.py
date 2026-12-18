@@ -65,7 +65,7 @@ from .convert import convert_upload
 from .image_io import ImageTooLarge, open_image
 from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
 from .image_map import (
-    GridTooWide, attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces,
+    Cancelled, GridTooWide, attach_banner_tiles, image_to_slot_grid, render_preview, shelf_faces,
 )
 from .litematic_writer import write_litematic
 from .palette import (
@@ -238,6 +238,53 @@ def _phase(name: str):
         yield
     finally:
         _record_timing(name, time.monotonic() - start)
+
+
+@app.errorhandler(Cancelled)
+def _cancelled(exc: Cancelled):
+    # The page has already given up on this one (it aborts the request when it sends the next).
+    return jsonify(error="Replaced by a newer preview."), 409
+
+
+# Previews being made, by upload: the newest request for an upload replaces the ones
+# before it, which stop at their next check (see _latest_preview).
+_preview_newest: dict[str, int] = {}
+_preview_running: dict[str, int] = {}
+_preview_cv = threading.Condition()
+PREVIEW_HANDOVER_SECONDS = 5.0
+
+
+@contextmanager
+def _latest_preview(token: str):
+    """Make this the upload's newest preview, and yield a `superseded()` check for it.
+
+    Settings change faster than big previews are made, and the page only shows the
+    newest: anything older still being made is wasted work. So this tells older ones
+    to stop, and waits (a moment at most) for them to, so they aren't holding the
+    visitor's share of the busy slots."""
+    with _preview_cv:
+        mine = _preview_newest.get(token, 0) + 1
+        _preview_newest[token] = mine
+        _preview_cv.notify_all()
+        _preview_cv.wait_for(
+            lambda: not _preview_running.get(token) or _preview_newest.get(token) != mine,
+            timeout=PREVIEW_HANDOVER_SECONDS,
+        )
+        if _preview_newest.get(token) != mine:  # an even newer one came in meanwhile
+            raise Cancelled
+        _preview_running[token] = _preview_running.get(token, 0) + 1
+    try:
+        yield lambda: _preview_newest.get(token) != mine
+    finally:
+        with _preview_cv:
+            left = _preview_running[token] - 1
+            if left:
+                _preview_running[token] = left
+            else:
+                del _preview_running[token]
+                if _preview_newest.get(token) == mine:
+                    del _preview_newest[token]
+            _preview_cv.notify_all()
 
 
 @app.errorhandler(Limited)
@@ -550,15 +597,15 @@ def _too_wide(cols: int) -> SettingsError:
     )
 
 
-def _make_grid(image, settings):
-    """Returns (grid, candidate_count, flat_palette_or_None)."""
+def _make_grid(image, settings, cancelled=None):
+    """Returns (grid, candidate_count, flat_palette_or_None). `cancelled`: see image_to_slot_grid."""
     try:
-        return _make_grid_unchecked(image, settings)
+        return _make_grid_unchecked(image, settings, cancelled)
     except GridTooWide as exc:  # auto-crop trimmed a frame, and that made it wider
         raise _too_wide(exc.cols) from None
 
 
-def _make_grid_unchecked(image, settings):
+def _make_grid_unchecked(image, settings, cancelled=None):
     # The width limit is checked by image_to_slot_grid (max_block_cols) as soon as it has
     # sized the grid -- after any auto-crop trim, which the page also sizes its sliders by --
     # and before any of the heavy work.
@@ -569,7 +616,7 @@ def _make_grid_unchecked(image, settings):
         edge_amount=settings["edge_amount"], blocks_wide=settings["width"],
         auto_crop=settings["auto_crop"],
         auto_align=settings["auto_align"], crop_offset=settings["crop_offset"],
-        crop_rect=settings["crop_rect"], max_block_cols=MAX_WIDTH_BLOCKS,
+        crop_rect=settings["crop_rect"], max_block_cols=MAX_WIDTH_BLOCKS, cancelled=cancelled,
         wood_faces=_shelf_faces(settings["woods"]) if settings["wood"] == MIXED_WOOD else None,
     )
     if settings["mode"] == "shape":
@@ -859,16 +906,26 @@ def api_preview():
 
     settings = _parse_settings(request.args)
     _note(**_settings_for_log(settings))
-    with _heavy():
+    with _latest_preview(request.args.get("token", "")) as superseded, _heavy():
+        def check():
+            if superseded():
+                _note(cancelled=1)
+                raise Cancelled
+        check()
         try:
             with _phase("grid"):
-                grid, palette_size, palette = _make_grid(session["image"], settings)
+                grid, palette_size, palette = _make_grid(session["image"], settings, cancelled=superseded)
         except FileNotFoundError as exc:
             return jsonify(error=f"This mode needs a local Minecraft client jar: {exc}"), 400
+        except Cancelled:
+            _note(cancelled=1)
+            raise
+        check()
         with _phase("render"):
             _attach_real_banner_tiles(grid)
             woods_used = _woods_used(grid, settings)
             preview_img = render_preview(grid, wood=settings["wood"], faces=_shelf_faces(woods_used), max_pixels=PREVIEW_MAX_PIXELS)
+        check()
         with _phase("encode"):
             preview_url = _png_data_url(preview_img)
     _note(blocks=f"{grid.block_cols}x{grid.block_rows}")

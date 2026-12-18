@@ -55,6 +55,64 @@ static int num_workers(Py_ssize_t work_items, Py_ssize_t min_per_thread) {
     return n < max_t ? n : max_t;
 }
 
+/* Hot loops that sum floats. Compilers won't reorder a float sum on their own (it changes
+ * the rounding), so these say they may (omp simd reduction; built with -fopenmp-simd, no
+ * OpenMP runtime needed), and on x86-64 Linux GCC also builds an AVX2/FMA copy of each,
+ * picked at load time on CPUs that have it. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__)
+#define I2BS_SIMD_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
+#else
+#define I2BS_SIMD_CLONES
+#endif
+
+/* Squared distance between two float vectors */
+I2BS_SIMD_CLONES
+static float sqdist_f32(const float *restrict x, const float *restrict c, Py_ssize_t n) {
+    float s = 0.0f;
+#pragma omp simd reduction(+:s)
+    for (Py_ssize_t i = 0; i < n; i++) {
+        float t = x[i] - c[i];
+        s += t * t;
+    }
+    return s;
+}
+
+I2BS_SIMD_CLONES
+static float dot_f32(const float *restrict x, const float *restrict y, Py_ssize_t n) {
+    float s = 0.0f;
+#pragma omp simd reduction(+:s)
+    for (Py_ssize_t i = 0; i < n; i++) s += x[i] * y[i];
+    return s;
+}
+
+I2BS_SIMD_CLONES
+static double dot_f64(const double *restrict x, const double *restrict y, Py_ssize_t n) {
+    double s = 0.0;
+#pragma omp simd reduction(+:s)
+    for (Py_ssize_t i = 0; i < n; i++) s += x[i] * y[i];
+    return s;
+}
+
+/* stack_layers' per-pattern sums: out[0..2] = sum a*R_c, out[3] = sum a*(R.C),
+ * out[4..6] = sum a^2*C_c, out[7] = sum a^2*|C|^2 */
+I2BS_SIMD_CLONES
+static void layer_sums(const float *restrict al, const float *restrict al2,
+                       const float *restrict R0, const float *restrict R1, const float *restrict R2,
+                       const float *restrict RC,
+                       const float *restrict C0, const float *restrict C1, const float *restrict C2,
+                       const float *restrict CC, Py_ssize_t px, float *out) {
+    float aR0 = 0.0f, aR1 = 0.0f, aR2 = 0.0f, aRC = 0.0f;
+    float a2C0 = 0.0f, a2C1 = 0.0f, a2C2 = 0.0f, a2CC = 0.0f;
+#pragma omp simd reduction(+:aR0, aR1, aR2, aRC, a2C0, a2C1, a2C2, a2CC)
+    for (Py_ssize_t p = 0; p < px; p++) {
+        float a = al[p], a2 = al2[p];
+        aR0 += a * R0[p]; aR1 += a * R1[p]; aR2 += a * R2[p]; aRC += a * RC[p];
+        a2C0 += a2 * C0[p]; a2C1 += a2 * C1[p]; a2C2 += a2 * C2[p]; a2CC += a2 * CC[p];
+    }
+    out[0] = aR0; out[1] = aR1; out[2] = aR2; out[3] = aRC;
+    out[4] = a2C0; out[5] = a2C1; out[6] = a2C2; out[7] = a2CC;
+}
+
 /*
  * dither_flat(work_f64, width, height, pal_f64, pal_sq_f64, n_pal, strength, out_idx_i64)
  */
@@ -165,6 +223,86 @@ static PyObject *py_dither_flat(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* Greedy pattern-layer stacking on one banner, planar float32: up to `bgt` rounds, each
+ * adding the (pattern, dye) that cuts the squared error against T most, while that gain is
+ * worth it. Updates C0..2, u and *err_io; writes the added layers to out_k/out_c and
+ * returns how many. R0..2, RC, CC are scratch (px each). */
+static Py_ssize_t greedy_stack(const float *T0, const float *T1, const float *T2,
+                               float *C0, float *C1, float *C2,
+                               float *R0, float *R1, float *R2, float *RC, float *CC,
+                               uint8_t *u, int64_t bgt, Py_ssize_t px, Py_ssize_t K,
+                               const float *alphas_f, const float *alphas2_f, const float *dye_f,
+                               const float *dye_sq_f, const float *a_sum2_f, const uint8_t *allowed,
+                               float min_ratio, float threshold,
+                               int32_t *out_k, int32_t *out_c, float *err_io, const float *round1) {
+    float err = *err_io;
+    Py_ssize_t added_cnt = 0;
+    for (int64_t round_ = 0; round_ < bgt; round_++) {
+        float best_new = INFINITY;
+        Py_ssize_t best_k = -1, best_c = -1;
+        const float *pre = round_ == 0 ? round1 : NULL;  /* (K, 8) sums worked out by the caller */
+
+        if (!pre) for (Py_ssize_t p = 0; p < px; p++) {
+            float c0 = C0[p], c1 = C1[p], c2 = C2[p];
+            float r0 = T0[p] - c0, r1 = T1[p] - c1, r2 = T2[p] - c2;
+            R0[p] = r0; R1[p] = r1; R2[p] = r2;
+            RC[p] = r0 * c0 + r1 * c1 + r2 * c2;
+            CC[p] = c0 * c0 + c1 * c1 + c2 * c2;
+        }
+        for (Py_ssize_t k = 0; k < K; k++) {
+            if (u[k]) continue;
+            float sums_buf[8];
+            const float *sums = sums_buf;
+            if (pre) sums = pre + k * 8;
+            else layer_sums(alphas_f + k * px, alphas2_f + k * px, R0, R1, R2, RC, C0, C1, C2, CC, px, sums_buf);
+            float aR0 = sums[0], aR1 = sums[1], aR2 = sums[2], aRC = sums[3];
+            float a2C0 = sums[4], a2C1 = sums[5], a2C2 = sums[6], a2CC = sums[7];
+
+            float base_term = err + 2.0f * aRC + a2CC;
+            float asum = a_sum2_f[k];
+            for (Py_ssize_t c = 0; c < 16; c++) {
+                if (!allowed[c]) continue;
+                float d0 = dye_f[c * 3], d1 = dye_f[c * 3 + 1], d2 = dye_f[c * 3 + 2];
+                float val = base_term
+                    - 2.0f * (aR0 * d0 + aR1 * d1 + aR2 * d2)
+                    + dye_sq_f[c] * asum
+                    - 2.0f * (a2C0 * d0 + a2C1 * d1 + a2C2 * d2);
+                if (val < best_new) {
+                    best_new = val;
+                    best_k = k;
+                    best_c = c;
+                }
+            }
+        }
+
+        if (best_k < 0) break;
+        float gain = err - best_new;
+        if (gain > min_ratio * err && gain > threshold) {
+            const float *ak = alphas_f + best_k * px;
+            float d0 = dye_f[best_c * 3], d1 = dye_f[best_c * 3 + 1], d2 = dye_f[best_c * 3 + 2];
+            float new_err = 0.0f;
+            for (Py_ssize_t p = 0; p < px; p++) {
+                float al = ak[p], oma = 1.0f - al;
+                float c0 = C0[p] * oma + d0 * al;
+                float c1 = C1[p] * oma + d1 * al;
+                float c2 = C2[p] * oma + d2 * al;
+                C0[p] = c0; C1[p] = c1; C2[p] = c2;
+                float r0 = T0[p] - c0, r1 = T1[p] - c1, r2 = T2[p] - c2;
+                new_err += r0 * r0 + r1 * r1 + r2 * r2;
+            }
+            err = new_err;
+            u[best_k] = 1;
+            out_k[added_cnt] = (int32_t)best_k;
+            out_c[added_cnt] = (int32_t)best_c;
+            added_cnt++;
+        } else {
+            break;
+        }
+    }
+    *err_io = err;
+    return added_cnt;
+}
+
 /* ---- stack_layers (planar float32 + pthreads) ---- */
 
 typedef struct {
@@ -189,10 +327,12 @@ typedef struct {
 static void *stack_worker(void *arg) {
     StackArgs *a = (StackArgs *)arg;
     Py_ssize_t px = a->px, K = a->K, max_rounds = a->max_rounds;
-    float *buf = (float *)malloc((size_t)(px * 6) * sizeof(float));
+    float *buf = (float *)malloc((size_t)(px * 11) * sizeof(float));
     if (!buf) return NULL;
     float *T0 = buf, *T1 = buf + px, *T2 = buf + 2 * px;
     float *C0 = buf + 3 * px, *C1 = buf + 4 * px, *C2 = buf + 5 * px;
+    /* per round: R = T - C, R.C and |C|^2 */
+    float *R0 = buf + 6 * px, *R1 = buf + 7 * px, *R2 = buf + 8 * px, *RC = buf + 9 * px, *CC = buf + 10 * px;
 
     for (Py_ssize_t n = a->start_n; n < a->end_n; n++) {
         const double *Td = a->target + n * px * 3;
@@ -216,74 +356,10 @@ static void *stack_worker(void *arg) {
             continue;
         }
 
-        for (int64_t round_ = 0; round_ < bgt; round_++) {
-            float best_new = INFINITY;
-            Py_ssize_t best_k = -1, best_c = -1;
-
-            for (Py_ssize_t k = 0; k < K; k++) {
-                if (u[k]) continue;
-                const float *ak = a->alphas_f + k * px;
-                const float *ak2 = a->alphas2_f + k * px;
-                float aR0 = 0.0f, aR1 = 0.0f, aR2 = 0.0f;
-                float a2C0 = 0.0f, a2C1 = 0.0f, a2C2 = 0.0f;
-                float aRC = 0.0f, a2CC = 0.0f;
-
-                for (Py_ssize_t p = 0; p < px; p++) {
-                    float al = ak[p];
-                    float al2 = ak2[p];
-                    float c0 = C0[p], c1 = C1[p], c2 = C2[p];
-                    float r0 = T0[p] - c0, r1 = T1[p] - c1, r2 = T2[p] - c2;
-                    aR0 += al * r0;
-                    aR1 += al * r1;
-                    aR2 += al * r2;
-                    a2C0 += al2 * c0;
-                    a2C1 += al2 * c1;
-                    a2C2 += al2 * c2;
-                    aRC += al * (r0 * c0 + r1 * c1 + r2 * c2);
-                    a2CC += al2 * (c0 * c0 + c1 * c1 + c2 * c2);
-                }
-
-                float base_term = err + 2.0f * aRC + a2CC;
-                float asum = a->a_sum2_f[k];
-                for (Py_ssize_t c = 0; c < 16; c++) {
-                    if (!a->allowed[c]) continue;
-                    float d0 = a->dye_f[c * 3], d1 = a->dye_f[c * 3 + 1], d2 = a->dye_f[c * 3 + 2];
-                    float val = base_term
-                        - 2.0f * (aR0 * d0 + aR1 * d1 + aR2 * d2)
-                        + a->dye_sq_f[c] * asum
-                        - 2.0f * (a2C0 * d0 + a2C1 * d1 + a2C2 * d2);
-                    if (val < best_new) {
-                        best_new = val;
-                        best_k = k;
-                        best_c = c;
-                    }
-                }
-            }
-
-            if (best_k < 0) break;
-            float gain = err - best_new;
-            if (gain > a->min_ratio * err && gain > a->threshold) {
-                const float *ak = a->alphas_f + best_k * px;
-                float d0 = a->dye_f[best_c * 3], d1 = a->dye_f[best_c * 3 + 1], d2 = a->dye_f[best_c * 3 + 2];
-                float new_err = 0.0f;
-                for (Py_ssize_t p = 0; p < px; p++) {
-                    float al = ak[p], oma = 1.0f - al;
-                    float c0 = C0[p] * oma + d0 * al;
-                    float c1 = C1[p] * oma + d1 * al;
-                    float c2 = C2[p] * oma + d2 * al;
-                    C0[p] = c0; C1[p] = c1; C2[p] = c2;
-                    float r0 = T0[p] - c0, r1 = T1[p] - c1, r2 = T2[p] - c2;
-                    new_err += r0 * r0 + r1 * r1 + r2 * r2;
-                }
-                err = new_err;
-                u[best_k] = 1;
-                a->out_k[n * max_rounds + added_cnt] = (int32_t)best_k;
-                a->out_c[n * max_rounds + added_cnt] = (int32_t)best_c;
-                added_cnt++;
-            } else {
-                break;
-            }
-        }
+        added_cnt = (int32_t)greedy_stack(T0, T1, T2, C0, C1, C2, R0, R1, R2, RC, CC, u, bgt, px, K,
+                                          a->alphas_f, a->alphas2_f, a->dye_f, a->dye_sq_f, a->a_sum2_f,
+                                          a->allowed, a->min_ratio, a->threshold,
+                                          a->out_k + n * max_rounds, a->out_c + n * max_rounds, &err, NULL);
         a->out_len[n] = added_cnt;
         if (added_cnt > 0) {
             for (Py_ssize_t p = 0; p < px; p++) {
@@ -378,6 +454,214 @@ static PyObject *py_stack_layers(PyObject *self, PyObject *args) {
 
     free(alphas_f); free(alphas2_f); free(a_sum2_f);
     for (int i = 0; i < 12; i++) PyBuffer_Release(&bufs[i]);
+    Py_RETURN_NONE;
+}
+
+/* ---- stack_best_start: shape mode's layer stacking, for each slot trying each of its m
+ * nearest banners as the start and keeping the stack that ends closest (pthreads) ---- */
+
+typedef struct {
+    Py_ssize_t start_s, end_s, px, K, m, max_rounds, max_layers;
+    float min_ratio, threshold;
+    const float *src;            /* (S, px*3) */
+    const float *cand;           /* (Nb, px*3) */
+    const int64_t *starts;       /* (S, m) bank indices */
+    const int64_t *start_layers; /* (Nb) layers each bank banner already has */
+    const uint8_t *start_used;   /* (Nb, K) patterns each bank banner already has */
+    const float *bank_sums;      /* (Nb, K, 8) or NULL: each bank banner's own part of the
+                                    first round's sums (see best_start_worker) */
+    const float *alphas_f, *alphas2_f, *dye_f, *dye_sq_f, *a_sum2_f;
+    const uint8_t *allowed;
+    int64_t *out_pick;           /* (S) which start, 0..m-1 */
+    int32_t *out_k, *out_c;      /* (S, max_rounds) */
+    int32_t *out_len;            /* (S) */
+    double *out_err;             /* (S) squared error of the result */
+} BestStartArgs;
+
+static void *best_start_worker(void *arg) {
+    BestStartArgs *a = (BestStartArgs *)arg;
+    Py_ssize_t px = a->px, K = a->K, m = a->m, R = a->max_rounds;
+    float *buf = (float *)malloc((size_t)(px * 12) * sizeof(float));
+    float *pre = (float *)malloc((size_t)(K * 8 + 1) * sizeof(float));
+    float *aT = (float *)malloc((size_t)(K * 3 + 1) * sizeof(float));
+    uint8_t *u = (uint8_t *)malloc((size_t)K);
+    int32_t *tk = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
+    int32_t *tc = (int32_t *)malloc((size_t)(R > 0 ? R : 1) * sizeof(int32_t));
+    if (!buf || !pre || !aT || !u || !tk || !tc) { free(buf); free(pre); free(aT); free(u); free(tk); free(tc); return NULL; }
+    float *T0 = buf, *T1 = buf + px, *T2 = buf + 2 * px;
+    float *C0 = buf + 3 * px, *C1 = buf + 4 * px, *C2 = buf + 5 * px;
+    float *R0 = buf + 6 * px, *R1 = buf + 7 * px, *R2 = buf + 8 * px, *RC = buf + 9 * px, *CC = buf + 10 * px;
+    float *TC = buf + 11 * px;
+
+    for (Py_ssize_t s = a->start_s; s < a->end_s; s++) {
+        const float *x = a->src + s * px * 3;
+        for (Py_ssize_t p = 0; p < px; p++) { T0[p] = x[p * 3]; T1[p] = x[p * 3 + 1]; T2[p] = x[p * 3 + 2]; }
+        /* The first round's sums split into the slot's part (sum a*T, once per slot), the
+         * start banner's (from bank_sums) and one cross term per start (sum a*(T.C)):
+         * sum a*R = sum a*T - sum a*C, sum a*(R.C) = sum a*(T.C) - sum a*|C|^2. */
+        if (a->bank_sums)
+            for (Py_ssize_t k = 0; k < K; k++) {
+                const float *ak = a->alphas_f + k * px;
+                aT[k * 3] = dot_f32(ak, T0, px); aT[k * 3 + 1] = dot_f32(ak, T1, px); aT[k * 3 + 2] = dot_f32(ak, T2, px);
+            }
+        float best_err = INFINITY;
+        a->out_pick[s] = 0;
+        a->out_len[s] = 0;
+        for (Py_ssize_t j = 0; j < m; j++) {
+            int64_t idx = a->starts[s * m + j];
+            const float *c = a->cand + idx * px * 3;
+            float err = 0.0f;
+            for (Py_ssize_t p = 0; p < px; p++) {
+                float c0 = c[p * 3], c1 = c[p * 3 + 1], c2 = c[p * 3 + 2];
+                C0[p] = c0; C1[p] = c1; C2[p] = c2;
+                float r0 = T0[p] - c0, r1 = T1[p] - c1, r2 = T2[p] - c2;
+                err += r0 * r0 + r1 * r1 + r2 * r2;
+            }
+            int64_t bgt = a->max_layers - a->start_layers[idx];
+            if (bgt > R) bgt = R;
+            Py_ssize_t n_added = 0;
+            if (err > a->threshold && bgt > 0) {
+                memcpy(u, a->start_used + idx * K, (size_t)K);
+                const float *round1 = NULL;
+                if (a->bank_sums) {
+                    for (Py_ssize_t p = 0; p < px; p++) TC[p] = T0[p] * C0[p] + T1[p] * C1[p] + T2[p] * C2[p];
+                    const float *bs = a->bank_sums + idx * K * 8;
+                    for (Py_ssize_t k = 0; k < K; k++) {
+                        if (u[k]) continue;
+                        const float *b = bs + k * 8;
+                        float *o = pre + k * 8;
+                        o[0] = aT[k * 3] - b[0]; o[1] = aT[k * 3 + 1] - b[1]; o[2] = aT[k * 3 + 2] - b[2];
+                        o[3] = dot_f32(a->alphas_f + k * px, TC, px) - b[3];
+                        o[4] = b[4]; o[5] = b[5]; o[6] = b[6]; o[7] = b[7];
+                    }
+                    round1 = pre;
+                }
+                n_added = greedy_stack(T0, T1, T2, C0, C1, C2, R0, R1, R2, RC, CC, u, bgt, px, K,
+                                       a->alphas_f, a->alphas2_f, a->dye_f, a->dye_sq_f, a->a_sum2_f,
+                                       a->allowed, a->min_ratio, a->threshold, tk, tc, &err, round1);
+            }
+            if (err < best_err) {
+                best_err = err;
+                a->out_pick[s] = j;
+                a->out_len[s] = (int32_t)n_added;
+                for (Py_ssize_t q = 0; q < n_added; q++) { a->out_k[s * R + q] = tk[q]; a->out_c[s * R + q] = tc[q]; }
+            }
+        }
+        a->out_err[s] = (double)best_err;
+    }
+    free(buf); free(pre); free(aT); free(u); free(tk); free(tc);
+    return NULL;
+}
+
+/* stack_best_start(src, cand, starts, start_layers, start_used, alphas, dye, allowed,
+ *                  S, Nb, px, K, m, max_rounds, max_layers, min_ratio, min_gain,
+ *                  out_pick, out_k, out_c, out_len, out_err[, bank_sums])
+ * src, cand float32; alphas (K, px) and dye (16, 3) float64; allowed (16,) uint8. */
+static PyObject *py_stack_best_start(PyObject *self, PyObject *args) {
+    PyObject *objs[13];
+    Py_ssize_t S, Nb, px, K, m, R, max_layers;
+    double min_ratio, min_gain;
+    PyObject *sums_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "OOOOOOOOnnnnnnnddOOOOO|O", &objs[0], &objs[1], &objs[2], &objs[3], &objs[4],
+                          &objs[5], &objs[6], &objs[7], &S, &Nb, &px, &K, &m, &R, &max_layers,
+                          &min_ratio, &min_gain, &objs[8], &objs[9], &objs[10], &objs[11], &objs[12], &sums_obj)) {
+        return NULL;
+    }
+    Py_buffer b_sums;
+    int has_sums = sums_obj != Py_None;
+    if (has_sums) {
+        if (get_buf(sums_obj, &b_sums, 0) < 0) return NULL;
+        if (b_sums.len < Nb * K * 8 * 4) {
+            PyBuffer_Release(&b_sums);
+            PyErr_SetString(PyExc_ValueError, "bank_sums too small");
+            return NULL;
+        }
+    }
+    if (S < 0 || Nb < 1 || px < 1 || K < 0 || m < 1 || R < 0) {
+        PyErr_SetString(PyExc_ValueError, "invalid sizes");
+        return NULL;
+    }
+    Py_ssize_t need[13] = {S * px * 12, Nb * px * 12, S * m * 8, Nb * 8, Nb * K, K * px * 8, 16 * 3 * 8, 16,
+                           S * 8, S * R * 4, S * R * 4, S * 4, S * 8};
+    Py_buffer bufs[13];
+    for (int i = 0; i < 13; i++) {
+        if (get_buf(objs[i], &bufs[i], i >= 8) < 0) {
+            for (int j = 0; j < i; j++) PyBuffer_Release(&bufs[j]);
+            if (has_sums) PyBuffer_Release(&b_sums);
+            return NULL;
+        }
+        if (bufs[i].len < need[i]) {
+            for (int j = 0; j <= i; j++) PyBuffer_Release(&bufs[j]);
+            if (has_sums) PyBuffer_Release(&b_sums);
+            PyErr_SetString(PyExc_ValueError, "buffer too small");
+            return NULL;
+        }
+    }
+    const int64_t *starts = (const int64_t *)bufs[2].buf;
+    for (Py_ssize_t i = 0; i < S * m; i++) {
+        if (starts[i] < 0 || starts[i] >= Nb) {
+            for (int j = 0; j < 13; j++) PyBuffer_Release(&bufs[j]);
+            if (has_sums) PyBuffer_Release(&b_sums);
+            PyErr_SetString(PyExc_ValueError, "start index out of range");
+            return NULL;
+        }
+    }
+    float *alphas_f = (float *)malloc((size_t)(K * px + 1) * sizeof(float));
+    float *alphas2_f = (float *)malloc((size_t)(K * px + 1) * sizeof(float));
+    float *a_sum2_f = (float *)malloc((size_t)(K + 1) * sizeof(float));
+    float dye_f[48], dye_sq_f[16];
+    if (!alphas_f || !alphas2_f || !a_sum2_f) {
+        free(alphas_f); free(alphas2_f); free(a_sum2_f);
+        for (int i = 0; i < 13; i++) PyBuffer_Release(&bufs[i]);
+        if (has_sums) PyBuffer_Release(&b_sums);
+        return PyErr_NoMemory();
+    }
+    Py_BEGIN_ALLOW_THREADS
+    const double *al = (const double *)bufs[5].buf, *dye = (const double *)bufs[6].buf;
+    for (Py_ssize_t k = 0; k < K; k++) {
+        double sum2 = 0.0;
+        for (Py_ssize_t p = 0; p < px; p++) {
+            float v = (float)al[k * px + p];
+            alphas_f[k * px + p] = v;
+            alphas2_f[k * px + p] = v * v;
+            sum2 += (double)v * v;
+        }
+        a_sum2_f[k] = (float)sum2;
+    }
+    for (int c = 0; c < 16; c++) {
+        double sq = 0.0;
+        for (int z = 0; z < 3; z++) { dye_f[c * 3 + z] = (float)dye[c * 3 + z]; sq += dye[c * 3 + z] * dye[c * 3 + z]; }
+        dye_sq_f[c] = (float)sq;
+    }
+    int nw = num_workers(S, 32);
+    BestStartArgs wargs[8];
+    pthread_t tids[8];
+    Py_ssize_t chunk = (S + nw - 1) / nw;
+    for (int t = 0; t < nw; t++) {
+        Py_ssize_t st = t * chunk, en = st + chunk;
+        if (en > S) en = S;
+        wargs[t] = (BestStartArgs){
+            .start_s = st, .end_s = en, .px = px, .K = K, .m = m, .max_rounds = R, .max_layers = max_layers,
+            .min_ratio = (float)min_ratio, .threshold = (float)(min_gain * (double)px),
+            .src = (const float *)bufs[0].buf, .cand = (const float *)bufs[1].buf, .starts = starts,
+            .start_layers = (const int64_t *)bufs[3].buf, .start_used = (const uint8_t *)bufs[4].buf,
+            .bank_sums = has_sums ? (const float *)b_sums.buf : NULL,
+            .alphas_f = alphas_f, .alphas2_f = alphas2_f, .dye_f = dye_f, .dye_sq_f = dye_sq_f, .a_sum2_f = a_sum2_f,
+            .allowed = (const uint8_t *)bufs[7].buf,
+            .out_pick = (int64_t *)bufs[8].buf, .out_k = (int32_t *)bufs[9].buf, .out_c = (int32_t *)bufs[10].buf,
+            .out_len = (int32_t *)bufs[11].buf, .out_err = (double *)bufs[12].buf,
+        };
+    }
+    if (nw == 1) {
+        best_start_worker(&wargs[0]);
+    } else {
+        for (int t = 0; t < nw; t++) pthread_create(&tids[t], NULL, best_start_worker, &wargs[t]);
+        for (int t = 0; t < nw; t++) pthread_join(tids[t], NULL);
+    }
+    Py_END_ALLOW_THREADS
+    free(alphas_f); free(alphas2_f); free(a_sum2_f);
+    for (int i = 0; i < 13; i++) PyBuffer_Release(&bufs[i]);
+    if (has_sums) PyBuffer_Release(&b_sums);
     Py_RETURN_NONE;
 }
 
@@ -1479,6 +1763,176 @@ static PyObject *py_dither_layered(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* ---- nearest_pruned_f32: each source patch's m nearest banners, exactly, skipping most
+ * of the bank (pthreads) ----
+ *
+ * Every banner is also described by its first NP_DIMS principal components (cproj) and the
+ * length of what they leave out (cr4: beyond the first 4, cr16: beyond all 16). For an
+ * orthonormal projection P and the rest R, |x-c|^2 = |P(x-c)|^2 + |R(x-c)|^2
+ * >= |Px-Pc|^2 + (|Rx|-|Rc|)^2, so a banner whose bound already exceeds the m-th best
+ * distance found so far can't be among the m nearest, and its full 600-number distance is
+ * never computed. Banners are sorted by their first component, so only a window around the
+ * patch's own is even looked at. The previous patch's nearest (usually its neighbor's, and
+ * similar) are tried first, so the cut-off is tight from the start. Ties go to the lower
+ * bank index, as argmin would. */
+
+#define NP_DIMS 16
+#define NP_MAXM 32
+
+typedef struct {
+    Py_ssize_t start, end, D, N, m;
+    const float *src;       /* (S, D) */
+    const float *cand;      /* (N, D), bank order */
+    const double *mu;       /* (D) */
+    const double *basis;    /* (NP_DIMS, D), orthonormal rows */
+    const float *cproj;     /* (N, NP_DIMS), sorted by component 0 */
+    const float *cr4;       /* (N), sorted */
+    const float *cr16;      /* (N), sorted */
+    const int64_t *order;   /* sorted position -> bank index */
+    int64_t *out_idx;       /* (S, m) bank indices, nearest first */
+    double *out_val;        /* (S, m) squared distances */
+} NearArgs;
+
+static inline int np_better(float v, int64_t oi, float bv, int64_t boi) {
+    return v < bv || (v == bv && oi < boi);
+}
+
+static void *near_worker(void *arg) {
+    NearArgs *a = (NearArgs *)arg;
+    Py_ssize_t D = a->D, N = a->N, m = a->m;
+    double *xd = (double *)malloc((size_t)D * sizeof(double));
+    if (!xd) return NULL;
+    float tv[NP_MAXM];
+    Py_ssize_t ti[NP_MAXM], prev[NP_MAXM];
+    Py_ssize_t nprev = 0;
+
+    for (Py_ssize_t s = a->start; s < a->end; s++) {
+        const float *x = a->src + s * D;
+        for (Py_ssize_t i = 0; i < D; i++) xd[i] = (double)x[i] - a->mu[i];
+        double n2 = dot_f64(xd, xd, D), p4 = 0.0, p16 = 0.0;
+        float xp[NP_DIMS];
+        for (int i = 0; i < NP_DIMS; i++) {
+            double v = dot_f64(a->basis + (Py_ssize_t)i * D, xd, D);
+            xp[i] = (float)v;
+            if (i < 4) p4 += v * v;
+            p16 += v * v;
+        }
+        float r4 = (float)sqrt(n2 - p4 > 0.0 ? n2 - p4 : 0.0);
+        float r16 = (float)sqrt(n2 - p16 > 0.0 ? n2 - p16 : 0.0);
+
+        for (Py_ssize_t i = 0; i < m; i++) { tv[i] = INFINITY; ti[i] = -1; }
+        float thr = INFINITY;
+
+#define NP_CONSIDER(J)                                                                     \
+        do {                                                                               \
+            Py_ssize_t j_ = (J);                                                           \
+            const float *cp = a->cproj + j_ * NP_DIMS;                                     \
+            float t_ = r4 - a->cr4[j_], lb = t_ * t_;                                      \
+            for (int i_ = 0; i_ < 4; i_++) { float u_ = xp[i_] - cp[i_]; lb += u_ * u_; }  \
+            if (lb > thr) break;                                                           \
+            t_ = r16 - a->cr16[j_]; lb = t_ * t_;                                          \
+            for (int i_ = 0; i_ < NP_DIMS; i_++) { float u_ = xp[i_] - cp[i_]; lb += u_ * u_; } \
+            if (lb > thr) break;                                                           \
+            int64_t oi = a->order[j_];                                                     \
+            float d_ = sqdist_f32(x, a->cand + oi * D, D);                                 \
+            Py_ssize_t last = m - 1;                                                       \
+            if (ti[last] >= 0 && !np_better(d_, oi, tv[last], a->order[ti[last]])) break;  \
+            int dup = 0;                                                                   \
+            for (Py_ssize_t q = 0; q < m; q++) if (ti[q] == j_) { dup = 1; break; }        \
+            if (dup) break;                                                                \
+            Py_ssize_t p_ = last;                                                          \
+            while (p_ > 0 && (ti[p_ - 1] < 0 || np_better(d_, oi, tv[p_ - 1], a->order[ti[p_ - 1]]))) { \
+                tv[p_] = tv[p_ - 1]; ti[p_] = ti[p_ - 1]; p_--;                            \
+            }                                                                              \
+            tv[p_] = d_; ti[p_] = j_;                                                      \
+            /* margin for float rounding in the bounds and distances */                    \
+            if (ti[last] >= 0) thr = tv[last] * 1.0001f + 1.0f;                            \
+        } while (0)
+
+        for (Py_ssize_t q = 0; q < nprev; q++) NP_CONSIDER(prev[q]);
+        /* first position whose component 0 is >= the patch's */
+        Py_ssize_t lo = 0, hi = N;
+        while (lo < hi) {
+            Py_ssize_t mid = (lo + hi) / 2;
+            if (a->cproj[mid * NP_DIMS] < xp[0]) lo = mid + 1; else hi = mid;
+        }
+        for (Py_ssize_t j = lo; j < N; j++) {
+            float dx = a->cproj[j * NP_DIMS] - xp[0];
+            if (dx * dx > thr) break;
+            NP_CONSIDER(j);
+        }
+        for (Py_ssize_t j = lo - 1; j >= 0; j--) {
+            float dx = xp[0] - a->cproj[j * NP_DIMS];
+            if (dx * dx > thr) break;
+            NP_CONSIDER(j);
+        }
+#undef NP_CONSIDER
+
+        nprev = 0;
+        for (Py_ssize_t i = 0; i < m; i++) {
+            a->out_idx[s * m + i] = ti[i] >= 0 ? a->order[ti[i]] : -1;
+            a->out_val[s * m + i] = (double)tv[i];
+            if (ti[i] >= 0) prev[nprev++] = ti[i];
+        }
+    }
+    free(xd);
+    return NULL;
+}
+
+/* nearest_pruned_f32(src, S, cand, N, D, mu, basis, cproj, cr4, cr16, order, m, out_idx, out_val) */
+static PyObject *py_nearest_pruned_f32(PyObject *self, PyObject *args) {
+    PyObject *objs[10];
+    Py_ssize_t S, N, D, m;
+    if (!PyArg_ParseTuple(args, "OnOnnOOOOOOnOO", &objs[0], &S, &objs[1], &N, &D, &objs[2], &objs[3],
+                          &objs[4], &objs[5], &objs[6], &objs[7], &m, &objs[8], &objs[9])) {
+        return NULL;
+    }
+    if (m < 1 || m > NP_MAXM || m > N || D < 1) {
+        PyErr_SetString(PyExc_ValueError, "invalid m or D");
+        return NULL;
+    }
+    /* expected sizes in bytes: src, cand, mu, basis, cproj, cr4, cr16, order, out_idx, out_val */
+    Py_ssize_t need[10] = {S * D * 4, N * D * 4, D * 8, NP_DIMS * D * 8, N * NP_DIMS * 4, N * 4, N * 4, N * 8, S * m * 8, S * m * 8};
+    Py_buffer bufs[10];
+    for (int i = 0; i < 10; i++) {
+        if (get_buf(objs[i], &bufs[i], i >= 8) < 0) {
+            for (int j = 0; j < i; j++) PyBuffer_Release(&bufs[j]);
+            return NULL;
+        }
+        if (bufs[i].len < need[i]) {
+            for (int j = 0; j <= i; j++) PyBuffer_Release(&bufs[j]);
+            PyErr_SetString(PyExc_ValueError, "buffer too small");
+            return NULL;
+        }
+    }
+    int nw = num_workers(S, 64);
+    NearArgs wargs[8];
+    pthread_t tids[8];
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t chunk = (S + nw - 1) / nw;
+    for (int t = 0; t < nw; t++) {
+        Py_ssize_t st = t * chunk, en = st + chunk;
+        if (en > S) en = S;
+        wargs[t] = (NearArgs){
+            .start = st, .end = en, .D = D, .N = N, .m = m,
+            .src = (const float *)bufs[0].buf, .cand = (const float *)bufs[1].buf,
+            .mu = (const double *)bufs[2].buf, .basis = (const double *)bufs[3].buf,
+            .cproj = (const float *)bufs[4].buf, .cr4 = (const float *)bufs[5].buf,
+            .cr16 = (const float *)bufs[6].buf, .order = (const int64_t *)bufs[7].buf,
+            .out_idx = (int64_t *)bufs[8].buf, .out_val = (double *)bufs[9].buf,
+        };
+    }
+    if (nw == 1) {
+        near_worker(&wargs[0]);
+    } else {
+        for (int t = 0; t < nw; t++) pthread_create(&tids[t], NULL, near_worker, &wargs[t]);
+        for (int t = 0; t < nw; t++) pthread_join(tids[t], NULL);
+    }
+    Py_END_ALLOW_THREADS
+    for (int i = 0; i < 10; i++) PyBuffer_Release(&bufs[i]);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef NativeMethods[] = {
     {"dither_flat", py_dither_flat, METH_VARARGS, "Floyd-Steinberg dithering in C"},
     {"dither_layered", py_dither_layered, METH_VARARGS, "Floyd-Steinberg dithering with layer stacking in C"},
@@ -1489,6 +1943,8 @@ static PyMethodDef NativeMethods[] = {
     {"nearest_and_topk_rgb", py_nearest_and_topk_rgb, METH_VARARGS, "Fused 3D RGB nearest + top-k in C"},
     {"wall_error_u8", py_wall_error_u8, METH_VARARGS, "Fast RMS wall error on uint8 arrays"},
     {"pack_long_array_be", py_pack_long_array_be, METH_VARARGS, "Pack Litematica bit array to big-endian bytes"},
+    {"stack_best_start", py_stack_best_start, METH_VARARGS, "Shape-mode layer stacking over each slot's best starts"},
+    {"nearest_pruned_f32", py_nearest_pruned_f32, METH_VARARGS, "Exact nearest banners with PCA-bound pruning"},
     {"encode_varints", py_encode_varints, METH_VARARGS, "Encode uint32 array to Sponge varint bytes"},
     {NULL, NULL, 0, NULL}
 };
