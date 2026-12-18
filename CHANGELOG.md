@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-18)
 
 - Big shape-matched previews are several times faster. At the largest size (203 x 160 blocks) a preview's matching took 9.5 s with one pattern layer and 25 s with six; it now takes 2 s and 7 s, with the same results (apart from exact ties, which can pick a different but identical-looking banner).
   - Each banner is now matched by an exact search that rules out most of the 10,000 candidates from a 16-number summary of each, instead of comparing every slot with every banner in full.
