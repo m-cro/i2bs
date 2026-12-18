@@ -37,6 +37,13 @@ except ImportError:  # pragma: no cover - pure-Python fallback if extension not 
 SLOTS_PER_BLOCK_WIDTH = 3
 
 
+class GridTooWide(ValueError):
+    """The grid came out wider than `max_block_cols` allowed (see image_to_slot_grid)."""
+    def __init__(self, cols: int):
+        super().__init__(f"the build would be {cols} blocks wide")
+        self.cols = cols
+
+
 @dataclass
 class SlotGrid:
     block_rows: int
@@ -65,6 +72,15 @@ class SlotGrid:
     # Mixed-wood builds only: woods[row][block_col], the shelf wood of every
     # block. None means every block uses the one wood passed to the writers.
     woods: list[list[str]] | None = None
+    # The region of the source the slot grid covers, as (left, top, right, bottom)
+    # fractions of its size. Unlike crop_box it isn't clipped to the image: a grid
+    # shifted by auto-align can start a little outside it. Its shelf lines are at
+    # left + k * (right - left) / block_cols, and likewise down.
+    grid_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+    # Width / height, in source pixels, of the region the grid's size was worked out
+    # from (after the user's crop and auto-crop's trim): with blocks_wide=None,
+    # block_cols = round(size_aspect * block_rows).
+    size_aspect: float = 1.0
 
 
 def compute_block_grid_size(
@@ -553,6 +569,7 @@ def image_to_slot_grid(
     max_layers: int = 1,
     pattern_alpha: dict[str, np.ndarray] | None = None,
     dyes: tuple[str, ...] | None = None,
+    max_block_cols: int | None = None,
 ) -> SlotGrid:
     """`color_map` ("nearest" or "scale", flat palettes only): "nearest" snaps each
     pixel to the closest palette color; "scale" stretches the image's brightness
@@ -580,6 +597,9 @@ def image_to_slot_grid(
     `dyes` limits every banner, stacked layers included, to those dye colors
     (None: all 16). The palette or shape bank is filtered to match.
 
+    `max_block_cols` raises GridTooWide if the grid would be wider (auto-crop sizes the
+    grid after trimming, so a caller's own estimate can come out a little low).
+
     `wood_faces` (wood name -> shelf_face) turns on mixed wood: each block gets
     whichever of those woods best matches the image where its frame shows
     (see _pick_woods), recorded in `grid.woods`.
@@ -601,10 +621,22 @@ def image_to_slot_grid(
     rgb_image = image if image.mode == "RGB" else image.convert("RGB")
     box = (origin[0], origin[1], origin[0] + rgb_image.size[0], origin[1] + rgb_image.size[1])
     crop_slack = (0.0, 0.0)
-    if auto_crop or auto_align:
+    trim = auto_crop and crop_rect is None
+    if trim and blocks_wide is None:
+        # Trim first and size the grid to what's left, so the shelves stay square: sized
+        # before trimming, a frame cut off the top and bottom stretched them sideways.
+        rgb_image, inner, _ = _auto_crop(rgb_image, slot_cols, block_rows, trim=True, align=False)
+        origin = (origin[0] + inner[0], origin[1] + inner[1])
+        box = (origin[0], origin[1], origin[0] + rgb_image.size[0], origin[1] + rgb_image.size[1])
+        block_cols, block_rows = compute_block_grid_size(rgb_image, blocks_tall, blocks_wide)
+        slot_cols = block_cols * SLOTS_PER_BLOCK_WIDTH
+        trim = False
+    if max_block_cols is not None and block_cols > max_block_cols:
+        raise GridTooWide(block_cols)
+    size_aspect = rgb_image.size[0] / rgb_image.size[1]
+    if trim or auto_align:
         rgb_image, inner, slack = _auto_crop(
-            rgb_image, slot_cols, block_rows, trim=auto_crop and crop_rect is None, align=auto_align,
-            offset=crop_offset,
+            rgb_image, slot_cols, block_rows, trim=trim, align=auto_align, offset=crop_offset,
         )
         box = (origin[0] + inner[0], origin[1] + inner[1], origin[0] + inner[2], origin[1] + inner[3])
         crop_slack = (slack[0] / full_w, slack[1] / full_h)
@@ -615,7 +647,9 @@ def image_to_slot_grid(
         ox, oy = _grid_phase(rgb_image, slot_cols, block_rows, edge_amount, shape_bank)
         if ox or oy:
             rgb_image = _shift_image(rgb_image, ox, oy)
-            box = (max(0, box[0] + ox), max(0, box[1] + oy), min(full_w, box[2] + ox), min(full_h, box[3] + oy))
+            box = (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
+    grid_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
+    box = (max(0, box[0]), max(0, box[1]), min(full_w, box[2]), min(full_h, box[3]))
     crop_box = None
     if box != (0, 0, full_w, full_h):
         crop_box = (box[0] / full_w, box[1] / full_h, box[2] / full_w, box[3] / full_h)
@@ -625,7 +659,7 @@ def image_to_slot_grid(
         grid = _shape_grid(
             rgb_image, shape_bank, block_cols, block_rows, slot_cols, edge_amount, max_layers, allowed,
         )
-        grid.crop_box, grid.crop_slack = crop_box, crop_slack
+        grid.crop_box, grid.crop_slack, grid.grid_box, grid.size_aspect = crop_box, crop_slack, grid_box, size_aspect
         grid.mean_error = wall_error(grid.shape_tiles, rgb_image)
         if wood_faces:
             grid.woods = _pick_woods(rgb_image, block_cols, block_rows, wood_faces)
@@ -692,7 +726,7 @@ def image_to_slot_grid(
         tiles = np.stack([np.stack([made[r * slot_cols + c][1] for c in range(slot_cols)]) for r in range(block_rows)])
     return SlotGrid(
         block_rows=block_rows, block_cols=block_cols, entries=entries, mean_error=wall_error(tiles, rgb_image),
-        crop_box=crop_box, crop_slack=crop_slack,
+        crop_box=crop_box, crop_slack=crop_slack, grid_box=grid_box, size_aspect=size_aspect,
         woods=_pick_woods(rgb_image, block_cols, block_rows, wood_faces) if wood_faces else None,
     )
 

@@ -648,7 +648,8 @@ const $ = (id) => document.getElementById(id);
 const JAR = {{ jar|tojson }};
 const WOOD_HEXES = {{ wood_hexes|tojson }};
 const MAX_UPLOAD = {{ max_upload|tojson }};
-let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null };
+let state = { token: null, suggestedWood: null, cropRect: null, cropBox: null, exceedsStructureLimit: false, woodsUsed: null,
+              imageSize: null, grid: null };  // grid: the last preview's {cols, rows, box} (see SlotGrid.grid_box)
 let previewTimer = null, previewSeq = 0, previewAbort = null;
 let previewBusy = false, previewAgain = false;  // one preview request at a time (see runPreview)
 
@@ -895,6 +896,7 @@ function resetToEmptyState() {
   uploadSeq++; setOriginalImage(null);
   clearTimeout(previewTimer); if (previewAbort) previewAbort.abort(); previewSeq++; previewAgain = false;
   state.token = null; state.suggestedWood = null; state.cropRect = null; state.cropBox = null; state.exceedsStructureLimit = false;
+  state.imageSize = null; state.grid = null;
   show($('changeImageBtn'), false); fileInput.value = '';
   show($('previewContent'), false); show($('previewPlaceholder'), true);
   show($('previewError'), false); showPreviewBusy(false); $('previewStatus').textContent = '';
@@ -936,22 +938,22 @@ async function uploadFile(file) {
   ['statBlocks', 'statBanners', 'statPalette'].forEach(id => { $(id).textContent = '–'; });
   show($('previewPlaceholder'), false); show($('previewContent'), true); show($('changeImageBtn'), true);
   showPreviewBusy(true);
+  // Every upload is compressed first (a lossy JPEG: it only ever becomes banners),
+  // which takes far less time on a phone than sending the original.
   let upload = file;
-  if (file.size > SHRINK_TARGET) {
-    $('previewStatus').textContent = 'Compressing…';
-    const tc = performance.now();
-    const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
-    timing.compress_ms = performance.now() - tc;
-    if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
-    if (compressed) {
-      upload = compressed;
-      if (!$('originalImg').naturalWidth) showLocalImage(compressed);  // a converted HEIC/TIFF can be shown now
-    }
-    // The server refuses anything over the limit too; this just says so sooner.
-    if (upload.size > SHRINK_TARGET) {
-      resetToEmptyState();
-      return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
-    }
+  $('previewStatus').textContent = 'Compressing…';
+  const tc = performance.now();
+  const compressed = await loadCompressor().then(() => compressImage(file)).catch(() => null);
+  timing.compress_ms = performance.now() - tc;
+  if (mySeq !== uploadSeq) return;  // another image was picked, or Change image was clicked
+  if (compressed) {
+    upload = compressed;
+    if (!$('originalImg').naturalWidth) showLocalImage(compressed);  // a converted HEIC/TIFF can be shown now
+  }
+  // The server refuses anything over the limit too; this just says so sooner.
+  if (upload.size > SHRINK_TARGET) {
+    resetToEmptyState();
+    return showUploadError(`That file is too large, even after compressing it (the limit is ${MAX_UPLOAD / 1048576} MB)`);
   }
   $('previewStatus').textContent = 'Uploading…';
   const fd = new FormData();
@@ -963,6 +965,7 @@ async function uploadFile(file) {
     if (mySeq !== uploadSeq) return;
     showPreviewBusy(false); $('previewStatus').textContent = '';
     state.token = data.token; state.cropRect = null; state.cropBox = null;
+    state.imageSize = [data.width, data.height]; state.grid = null; syncLockedWidth();
     state.suggestedWood = data.suggested_wood;
     if (data.suggested_wood && !isMixedWood()) { $('woodSelect').value = data.suggested_wood; paintWoodSwatch(); }
     $('fileName').textContent = file.name || 'Pasted image'; $('fileName').title = file.name || '';
@@ -986,6 +989,39 @@ function updateStructureWarning() {
 document.querySelectorAll('.fmt').forEach(el => el.addEventListener('change', updateStructureWarning));
 
 // ---- live preview ----
+const SLIDE_WAIT = 750;    // ms a slider or the crop window must rest, mid-drag, before a preview is asked for
+const RELEASE_WAIT = 200;  // ms after letting go of one
+
+// With Lock ratio on, the width the server will pick for this height: the aspect ratio
+// of the image (or the crop) times the height, as compute_block_grid_size does. Shown
+// as the height slider moves; the preview's answer then confirms it. The last preview's
+// own aspect is used while the crop and auto-crop are as they were for it (it allows
+// for the frame auto-crop trimmed).
+// Python's round(): halves go to the even neighbor (76.5 -> 76), where Math.round goes up
+const roundLikePython = (x) => (Math.abs(x % 1) === 0.5 ? 2 * Math.round(x / 2) : Math.round(x));
+function lockedWidth(height) {
+  const g = state.grid;
+  if (g && g.aspect && g.cropRect === (state.cropRect ? state.cropRect.join() : null) && g.autoCrop === $('autoCropCheck').checked) {
+    return Math.max(1, roundLikePython(g.aspect * height));
+  }
+  if (!state.imageSize) return null;
+  const [W, H] = state.imageSize;
+  let w = W, h = H;
+  if (state.cropRect) {
+    const [l, t, r, b] = state.cropRect;
+    const x0 = Math.min(Math.max(Math.round(l * W), 0), W - 1), y0 = Math.min(Math.max(Math.round(t * H), 0), H - 1);
+    w = Math.max(x0 + 1, Math.min(Math.round(r * W), W)) - x0;
+    h = Math.max(y0 + 1, Math.min(Math.round(b * H), H)) - y0;
+  }
+  return Math.max(1, roundLikePython(w / h * height));
+}
+function syncLockedWidth() {
+  if (!$('lockAspectCheck').checked) return;
+  const w = lockedWidth(parseInt($('heightRange').value, 10));
+  if (w === null) return;
+  $('widthRange').value = w; $('widthVal').textContent = w;  // the label shows it even past the slider's end
+}
+
 function schedulePreview(delay = 250) {
   if (!state.token) return;
   clearTimeout(previewTimer);
@@ -1040,6 +1076,9 @@ async function runPreview() {
     const data = await api('/api/preview?' + params.toString(), { signal: previewAbort.signal }, timing);
     if (mySeq !== previewSeq) return;
     if (s.lock_aspect) { $('widthRange').value = data.block_cols; $('widthVal').textContent = data.block_cols; }
+    // What the grid was sized from: lockedWidth() reuses it while nothing that changes it has.
+    state.grid = { cols: data.block_cols, rows: data.block_rows, box: data.grid_box, aspect: data.size_aspect,
+                   cropRect: state.cropRect ? state.cropRect.join() : null, autoCrop: s.auto_crop };
     drawCropWindow(data.crop_box || null);
     $('previewImg').src = data.preview;
     timing.bytes = data.preview.length;
@@ -1088,21 +1127,65 @@ function drawCropWindow(box) {
   el.classList.remove('hidden');
   $('cropReset').classList.toggle('hidden', !state.cropRect);
 }
-function setCropRect(r) { state.cropRect = r; drawCropWindow(); schedulePreview(120); }
+function setCropRect(r, delay = RELEASE_WAIT) { state.cropRect = r; drawCropWindow(); syncLockedWidth(); schedulePreview(delay); }
 (function () {
   const el = $('cropWindow'), img = $('originalImg');
   let drag = null;
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  // With Auto-crop on, the window moves and resizes by whole shelves, on the shelf lines
+  // of the last preview, and Height (and Width) follow the number of shelves inside it:
+  // shelves keep their size, so cropping takes whole shelves off the build. A line may
+  // sit up to half a shelf outside the image (auto-align can shift the grid that far).
+  function lattice() {
+    const g = state.grid;
+    if (!$('autoCropCheck').checked || !g || !g.box) return null;
+    const axis = (origin, span, n) => {
+      const step = span / n;
+      const lo = Math.ceil(-origin / step - 0.5), hi = Math.floor((1 - origin) / step + 0.5);
+      return step > 0 && hi - lo >= 1 ? { origin, step, lo, hi, at: i => clamp(origin + i * step, 0, 1), near: f => Math.round((f - origin) / step) } : null;
+    };
+    const x = axis(g.box[0], g.box[2] - g.box[0], g.cols), y = axis(g.box[1], g.box[3] - g.box[1], g.rows);
+    return x && y ? { x, y } : null;
+  }
   el.addEventListener('pointerdown', (e) => {
     e.preventDefault(); e.stopPropagation();
     el.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, y: e.clientY, handle: e.target.dataset.h || 'move', start: (state.cropRect || state.cropBox || [0, 0, 1, 1]).slice() };
+    const start = (state.cropRect || state.cropBox || [0, 0, 1, 1]).slice();
+    drag = { x: e.clientX, y: e.clientY, handle: e.target.dataset.h || 'move', start, moved: false, snap: lattice() };
+    if (drag.snap) {  // the window's edges as shelf-line indices
+      const { x, y } = drag.snap;
+      const i0 = clamp(x.near(start[0]), x.lo, x.hi - 1), j0 = clamp(y.near(start[1]), y.lo, y.hi - 1);
+      drag.idx = [i0, j0, clamp(x.near(start[2]), i0 + 1, x.hi), clamp(y.near(start[3]), j0 + 1, y.hi)];
+      drag.last = '';
+    }
   });
   el.addEventListener('pointermove', (e) => {
     if (!drag) return;
     const dx = (e.clientX - drag.x) / img.clientWidth, dy = (e.clientY - drag.y) / img.clientHeight;
-    let [l, t, r, b] = drag.start;
     const hd = drag.handle;
+    if (drag.snap) {
+      const { x, y } = drag.snap;
+      let [i0, j0, i1, j1] = drag.idx;
+      const kx = Math.round(dx / x.step), ky = Math.round(dy / y.step);
+      if (hd === 'move') {
+        const mx = clamp(kx, x.lo - i0, x.hi - i1), my = clamp(ky, y.lo - j0, y.hi - j1);
+        i0 += mx; i1 += mx; j0 += my; j1 += my;
+      } else {
+        if (hd.includes('w')) i0 = clamp(i0 + kx, x.lo, i1 - 1);
+        if (hd.includes('e')) i1 = clamp(i1 + kx, i0 + 1, x.hi);
+        if (hd.includes('n')) j0 = clamp(j0 + ky, y.lo, j1 - 1);
+        if (hd.includes('s')) j1 = clamp(j1 + ky, j0 + 1, y.hi);
+      }
+      const key = [i0, j0, i1, j1].join();
+      if (key === drag.last) return;  // still on the same shelf lines
+      drag.last = key; drag.moved = true;
+      const rows = clamp(j1 - j0, 1, +$('heightRange').max), cols = clamp(i1 - i0, 1, +$('widthRange').max);
+      $('heightRange').value = rows; $('heightVal').textContent = rows;
+      if (!$('lockAspectCheck').checked) { $('widthRange').value = cols; $('widthVal').textContent = cols; }
+      setCropRect([x.at(i0), y.at(j0), x.at(i1), y.at(j1)], SLIDE_WAIT);
+      return;
+    }
+    let [l, t, r, b] = drag.start;
     if (hd === 'move') {
       const w = r - l, h = b - t;
       l = clamp(l + dx, 0, 1 - w); t = clamp(t + dy, 0, 1 - h); r = l + w; b = t + h;
@@ -1112,9 +1195,10 @@ function setCropRect(r) { state.cropRect = r; drawCropWindow(); schedulePreview(
       if (hd.includes('n')) t = clamp(t + dy, 0, b - MIN_CROP);
       if (hd.includes('s')) b = clamp(b + dy, t + MIN_CROP, 1);
     }
-    setCropRect([l, t, r, b]);
+    drag.moved = true;
+    setCropRect([l, t, r, b], SLIDE_WAIT);
   });
-  const end = () => { drag = null; };
+  const end = () => { if (drag?.moved) schedulePreview(RELEASE_WAIT); drag = null; };
   el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
   el.addEventListener('dblclick', () => setCropRect(null));
   $('cropReset').addEventListener('click', () => setCropRect(null));
@@ -1290,13 +1374,20 @@ const viewer = (function () {
 })();
 
 // ---- setting listeners ----
-$('layersRange').addEventListener('input', () => { $('layersVal').textContent = $('layersRange').value; schedulePreview(250); });
-$('fidelityRange').addEventListener('input', () => { $('fidelityVal').textContent = $('fidelityRange').value; schedulePreview(350); });
+// Sliders: the value shows at once, but nothing is sent while one is being dragged
+// until it rests for SLIDE_WAIT; letting go sends it after RELEASE_WAIT.
+function onSlide(id, show) {
+  const el = $(id);
+  el.addEventListener('input', () => { show(el.value); schedulePreview(SLIDE_WAIT); });
+  el.addEventListener('change', () => schedulePreview(RELEASE_WAIT));
+}
+onSlide('layersRange', v => { $('layersVal').textContent = v; });
+onSlide('fidelityRange', v => { $('fidelityVal').textContent = v; });
+onSlide('edgeRange', v => { $('edgeVal').textContent = edgeLabel(parseInt(v, 10)); });
+onSlide('heightRange', v => { $('heightVal').textContent = v; syncLockedWidth(); });
+onSlide('widthRange', v => { $('widthVal').textContent = v; });
 ['autoCropCheck', 'autoAlignCheck'].forEach(id => $(id).addEventListener('change', () => schedulePreview(0)));
-$('edgeRange').addEventListener('input', () => { $('edgeVal').textContent = edgeLabel(parseInt($('edgeRange').value, 10)); schedulePreview(350); });
-$('heightRange').addEventListener('input', () => { $('heightVal').textContent = $('heightRange').value; schedulePreview(350); });
-$('widthRange').addEventListener('input', () => { $('widthVal').textContent = $('widthRange').value; schedulePreview(350); });
-$('lockAspectCheck').addEventListener('change', () => { $('widthRange').disabled = $('lockAspectCheck').checked; schedulePreview(0); });
+$('lockAspectCheck').addEventListener('change', () => { $('widthRange').disabled = $('lockAspectCheck').checked; syncLockedWidth(); schedulePreview(0); });
 
 // ---- generate ----
 $('generateBtn').addEventListener('click', async () => {

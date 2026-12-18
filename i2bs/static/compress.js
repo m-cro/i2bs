@@ -2,29 +2,35 @@
 //
 // Loaded by the page on the first upload; the page provides SHRINK_TARGET (the
 // most a file may weigh, a little under the server's limit) and STATIC_URL, and
-// calls compressImage(file).
+// calls compressImage(file) for every upload.
 //
-// - JPEGs and PNGs are re-encoded. WebPs, HEICs and TIFFs are converted: lossy
-//   sources (WebP, HEIC) to JPEG, lossless ones (lossless WebP, TIFF) and anything
-//   transparent to PNG. HEIC and TIFF are decoded with bundled decoders
-//   (static/vendor/), fetched only when needed.
-// - Under the limit that's one pass at full resolution (JPEG quality 0.92, PNG
-//   lossless), and a JPEG or PNG keeps the new copy only if it saves at least 10%:
-//   a JPEG loses a little each time it's re-encoded. Canvas pixels are 8-bit and
-//   premultiplied, so images with transparency, more than 8 bits per channel,
-//   several frames or pages, or (for PNGs) a color profile are left as they are
-//   unless they're over the limit. Over the limit, quality and then resolution
-//   are lowered until the file fits.
+// - The image only ever becomes banners, a few source pixels each, so every upload
+//   goes up as a JPEG at quality 0.8 (lower if it must, to fit the limit): JPEGs are
+//   re-encoded, and PNGs, WebPs, HEICs and TIFFs converted. A copy is kept only if
+//   it saves at least 10% (a JPEG loses a little each time it's re-encoded), and
+//   always for formats the server would otherwise have to convert. HEIC and TIFF
+//   are decoded with bundled decoders (static/vendor/), fetched only when needed.
+// - Nothing is shrunk below what the biggest build can use (BUILD_MAX_W x
+//   BUILD_MAX_H source pixels across a whole image), unless it must be, to fit.
+// - Canvas pixels are premultiplied, so images with transparent pixels (an alpha
+//   channel alone doesn't count: screenshots often have a fully opaque one) and
+//   animated or multi-page ones are left as they are unless they're over the limit,
+//   and then stay PNG.
 // - A canvas re-encode drops all metadata, so the original's EXIF, XMP, IPTC (from
-//   JPEGs), comments and PNG text are copied into the new file. Color profiles are copied
-//   only for HEIC and TIFF, whose pixels the bundled decoders leave as they are;
-//   the browser converts everything else to sRGB as it decodes it.
+//   JPEGs), comments and PNG text (as JPEG comments, "keyword: text") are copied into
+//   the new file. Color profiles are copied only for HEIC and TIFF, whose pixels the
+//   bundled decoders leave as they are; the browser converts everything else to sRGB
+//   as it decodes it.
 
 const PNG_SIG = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 const KEEP_PNG_CHUNKS = ['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME'];
 const XMP_JPEG_HEADER = 'http://ns.adobe.com/xap/1.0/\0';
 const BITMAP_OPTIONS = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
 const IOS_CANVAS_PIXELS = 16e6;  // iOS Safari's canvas area cap is about 16.7 megapixels
+const LOSSY_QUALITY = 0.8;        // JPEG quality for uploads (0.7 and 0.6 if it must, to fit)
+// The most source pixels any build samples: 300 blocks x 3 banners x 10 px across,
+// 160 blocks x 20 px down (the server's limits and its per-banner patch size).
+const BUILD_MAX_W = 9000, BUILD_MAX_H = 3200;
 
 // ---- bytes ----
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
@@ -176,6 +182,41 @@ async function metadataBlocks(kind, { exif, xmp, icc }) {
   return blocks;
 }
 
+// A PNG's metadata chunks as JPEG segments: eXIf as EXIF, the XMP packet as XMP,
+// other text as comments ("keyword: text"). tIME goes: EXIF has the dates.
+async function inflate(data) {
+  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function pngBlocksAsJpeg(blocks) {
+  let exif = null, xmp = null;
+  const comments = [], latin1 = new TextDecoder('latin1'), utf8 = new TextDecoder();
+  for (const { bytes } of blocks) {
+    const type = text(bytes, 4, 4), data = bytes.subarray(8, bytes.length - 4);
+    const nul = data.indexOf(0);
+    if (type === 'eXIf') { exif = data; continue; }
+    if (nul < 0) continue;
+    const keyword = latin1.decode(data.subarray(0, nul));
+    try {
+      if (type === 'tEXt') comments.push(`${keyword}: ${latin1.decode(data.subarray(nul + 1))}`);
+      else if (type === 'zTXt') comments.push(`${keyword}: ${latin1.decode(await inflate(data.subarray(nul + 2)))}`);
+      else if (type === 'iTXt') {
+        const compressed = data[nul + 1] === 1;
+        const lang = data.indexOf(0, nul + 3), translated = data.indexOf(0, lang + 1);
+        if (lang < 0 || translated < 0) continue;
+        let body = data.subarray(translated + 1);
+        if (compressed) body = await inflate(body);
+        if (keyword === 'XML:com.adobe.xmp') xmp = body;
+        else comments.push(`${keyword}: ${utf8.decode(body)}`);
+      }
+    } catch (_) { /* a damaged text chunk: leave it out */ }
+  }
+  const out = await metadataBlocks('jpeg', { exif, xmp });
+  const enc = new TextEncoder();
+  for (const c of comments) out.push({ bytes: jpegSegment(0xFE, enc.encode(c).subarray(0, 65533)), tiff: -1 });
+  return out;
+}
+
 // ---- reading each format ----
 // Returns what compressImage needs:
 //   kind ('jpeg' or 'png') and blocks, for JPEG and PNG (the output format is the input's)
@@ -202,11 +243,12 @@ function readPng(b, chunks) {
   const v = view(b);
   const blocks = chunks.filter(c => KEEP_PNG_CHUNKS.includes(c.type))
     .map(c => ({ bytes: b.slice(c.start, c.end), tiff: c.type === 'eXIf' ? 8 : -1 }));
-  // Re-encoding would lose frames after the first (APNG), the colors under transparent
-  // pixels (which the server uses), 16-bit precision or wide-gamut color
-  const onlyToFit = b[25] === 4 || b[25] === 6 || b[24] === 16
-    || chunks.some(c => ['acTL', 'tRNS', 'iCCP'].includes(c.type));
-  return { kind: 'png', blocks, w: v.getUint32(16), h: v.getUint32(20), onlyToFit };
+  // Re-encoding would lose frames after the first (APNG). An alpha channel is often
+  // fully opaque (screenshots): compressImage checks the pixels before keeping it PNG.
+  // 16-bit precision and wide-gamut color don't matter: it all becomes banners.
+  const onlyToFit = chunks.some(c => c.type === 'acTL');
+  const maybeAlpha = b[25] === 4 || b[25] === 6 || chunks.some(c => c.type === 'tRNS');
+  return { kind: 'png', blocks, w: v.getUint32(16), h: v.getUint32(20), onlyToFit, maybeAlpha };
 }
 
 function readWebp(b) {
@@ -231,7 +273,7 @@ function readWebp(b) {
   }
   if (exif && text(exif, 0, 6) === 'Exif\0\0') exif = exif.subarray(6);  // some writers add the JPEG header
   // The browser decodes WebPs to sRGB, so their color profile no longer applies
-  return { converted: true, raw: { exif, xmp }, lossless, alpha, w, h, onlyToFit: animated || alpha };
+  return { converted: true, raw: { exif, xmp }, lossless, maybeAlpha: alpha, w, h, onlyToFit: animated };
 }
 
 // ISO base media boxes in b[start, end): [{type, start (of the payload), end}]
@@ -522,6 +564,22 @@ async function decodeInBrowser(file, meta) {
   return { source: img, rotated };
 }
 
+// Whether an image has no transparent pixels, checked on a copy of at most ~1 megapixel:
+// shrinking averages alpha, so even one transparent pixel leaves it under 255 there.
+function isOpaque(source) {
+  const nw = source.naturalWidth || source.width, nh = source.naturalHeight || source.height;
+  const k = Math.min(1, Math.sqrt(1e6 / (nw * nh)));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(nw * k)); c.height = Math.max(1, Math.round(nh * k));
+  try {
+    const ctx = c.getContext('2d');
+    ctx.drawImage(source, 0, 0, c.width, c.height);
+    const px = ctx.getImageData(0, 0, c.width, c.height).data;
+    for (let i = 3; i < px.length; i += 4) if (px[i] !== 255) return false;
+    return true;
+  } catch (_) { return false; } finally { c.width = c.height = 0; }
+}
+
 // A compressed or converted copy of an image with its metadata, under SHRINK_TARGET;
 // null if there's no such copy, in which case a file that already fits goes up as it is
 async function compressImage(file) {
@@ -545,19 +603,27 @@ async function compressImage(file) {
   const { source, rotated } = decoded;
   const canvas = document.createElement('canvas');
   try {
-    if (meta.converted) {
-      meta.kind = meta.lossless || meta.alpha ? 'png' : 'jpeg';
-      meta.blocks = await metadataBlocks(meta.kind, meta.raw);
+    if (meta.maybeAlpha && !isOpaque(source)) {
+      meta.alpha = true;
+      if (!mustShrink) return null;  // keep the colors under transparent pixels (the server uses them)
     }
+    // Everything becomes a JPEG but what's transparent or animated, which stays PNG.
+    const outKind = meta.alpha || meta.onlyToFit ? 'png' : 'jpeg';
+    if (meta.converted) meta.blocks = await metadataBlocks(outKind, meta.raw);
+    else if (meta.kind === 'png' && outKind === 'jpeg') meta.blocks = await pngBlocksAsJpeg(meta.blocks);
+    const changesFormat = meta.converted || meta.kind !== outKind;
+    meta.kind = outKind;
     const nw = source.naturalWidth || source.width, nh = source.naturalHeight || source.height;
     let scale = nw * nh <= IOS_CANVAS_PIXELS || canvasFits(nw, nh) ? 1 : Math.min(1, Math.sqrt(IOS_CANVAS_PIXELS / (nw * nh)));
-    if (scale < 1 && !mustShrink) return null;  // it already fits: don't trade resolution for size
-    const type = meta.kind === 'jpeg' ? 'image/jpeg' : 'image/png';
-    if (mustShrink && meta.kind === 'png' && file.size > SHRINK_TARGET * 1.5) {
+    if (scale < 1 && !mustShrink) return null;  // it already fits: don't trade usable resolution for size
+    // Detail no build can use goes, though: either axis down to the most a build samples.
+    scale = Math.min(scale, Math.max(Math.min(1, BUILD_MAX_W / nw), Math.min(1, BUILD_MAX_H / nh)));
+    const type = outKind === 'jpeg' ? 'image/jpeg' : 'image/png';
+    if (mustShrink && outKind === 'png' && file.size > SHRINK_TARGET * 1.5) {
       scale = Math.min(scale, Math.sqrt(SHRINK_TARGET / file.size) * 1.1);
     }
     // Lower JPEG quality before resolution: big builds sample up to ~9000 px across
-    const qualities = meta.kind === 'jpeg' ? [0.92, 0.85, 0.75] : [undefined];
+    const qualities = outKind === 'jpeg' ? (mustShrink ? [LOSSY_QUALITY, 0.7, 0.6] : [LOSSY_QUALITY]) : [undefined];
     for (let attempt = 0; attempt < 8; attempt++) {
       const w = Math.max(1, Math.round(nw * scale)), h = Math.max(1, Math.round(nh * scale));
       canvas.width = w; canvas.height = h;  // one canvas, freed at the end: iOS also caps total canvas memory
@@ -566,10 +632,10 @@ async function compressImage(file) {
       for (const q of qualities) {
         const blob = await canvasBlob(canvas, type, q);
         if (!blob) return null;
-        const out = withMetadata(new Uint8Array(await blob.arrayBuffer()), meta.kind, meta.blocks, w, h, rotated);
+        const out = withMetadata(new Uint8Array(await blob.arrayBuffer()), outKind, meta.blocks, w, h, rotated);
         if (out.length <= SHRINK_TARGET && (mustShrink || meta.converted || out.length <= 0.9 * file.size)) {
-          const name = meta.converted ? (file.name || 'image').replace(/\.[^.]*$/, '') + (meta.kind === 'jpeg' ? '.jpg' : '.png') : file.name;
-          return new File([out], name || 'pasted-image.png', { type });
+          const name = changesFormat ? (file.name || 'image').replace(/\.[^.]*$/, '') + (outKind === 'jpeg' ? '.jpg' : '.png') : file.name;
+          return new File([out], name || (outKind === 'jpeg' ? 'pasted-image.jpg' : 'pasted-image.png'), { type });
         }
         if (!mustShrink) return null;  // it already fits: no lower quality or resolution
         size = out.length;

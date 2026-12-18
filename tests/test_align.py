@@ -4,6 +4,7 @@ image's edges line up with it."""
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from i2bs import image_map
@@ -58,3 +59,40 @@ def test_offset_is_cached(monkeypatch):
     first = _grid_phase(img, 6, 4, 0.0, None)
     monkeypatch.setattr(image_map, "_best_phase", lambda *a: (_ for _ in ()).throw(AssertionError("not cached")))
     assert _grid_phase(img.copy(), 6, 4, 0.0, None) == first
+
+
+def test_grid_box_follows_the_shift_past_the_image_edge():
+    img = _edge_image()
+    grid = image_to_slot_grid(img, 4, build_all_palette(), blocks_wide=2, auto_align=True)
+    # moved half a banner down: the grid starts above the image, crop_box stays inside it
+    assert grid.grid_box[1] < 0 and grid.grid_box[3] < 1
+    assert grid.crop_box[1] == 0
+    assert abs((grid.grid_box[3] - grid.grid_box[1]) - 1) < 1e-9  # same size as the image
+
+
+def test_grid_box_is_the_whole_image_without_cropping():
+    img = Image.new("RGB", (60, 40), (120, 80, 200))
+    assert image_to_slot_grid(img, 2, build_all_palette(), blocks_wide=2).grid_box == (0.0, 0.0, 1.0, 1.0)
+
+
+def _framed(w=200, h=100, frame=10):
+    """A busy picture inside a plain frame `frame` px deep along the top and bottom."""
+    rng = np.random.default_rng(1)
+    arr = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    arr[:frame] = arr[-frame:] = 250
+    return Image.fromarray(arr)
+
+
+def test_auto_crop_sizes_the_grid_after_trimming():
+    # 200 x 100 with 10 px off the top and bottom leaves 200 x 80: at 4 blocks tall,
+    # 10 blocks wide (square shelves), not the 8 the untrimmed 2:1 image would give.
+    grid = image_to_slot_grid(_framed(), 4, build_all_palette(), auto_crop=True)
+    assert (grid.block_cols, grid.block_rows) == (10, 4)
+    l, t, r, b = grid.grid_box
+    assert abs(((r - l) * 200 / grid.block_cols) / ((b - t) * 100 / grid.block_rows) - 1) < 0.02
+
+
+def test_too_wide_after_trimming_is_refused():
+    with pytest.raises(image_map.GridTooWide) as exc:
+        image_to_slot_grid(_framed(), 4, build_all_palette(), auto_crop=True, max_block_cols=9)
+    assert exc.value.cols == 10

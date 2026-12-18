@@ -64,7 +64,9 @@ from .colors import DYE_COLORS, MIXED_WOOD, WOOD_COLORS, WOOD_VARIANTS, parse_dy
 from .convert import convert_upload
 from .image_io import ImageTooLarge, open_image
 from .limits import BusyLimiter, Limited, Rate, RateLimiter, client_key
-from .image_map import attach_banner_tiles, compute_block_grid_size, image_to_slot_grid, render_preview, shelf_faces
+from .image_map import (
+    GridTooWide, attach_banner_tiles, compute_block_grid_size, image_to_slot_grid, render_preview, shelf_faces,
+)
 from .litematic_writer import write_litematic
 from .palette import (
     MAX_LAYERS, build_custom_palette, build_detailed_palette, build_shape_bank, dedupe_by_color, pattern_alphas,
@@ -541,8 +543,22 @@ def get_shape_bank():
         return _shape_bank_cache
 
 
+def _too_wide(cols: int) -> SettingsError:
+    return SettingsError(
+        f"That build would be {cols} blocks wide (the limit is {MAX_WIDTH_BLOCKS}). "
+        "Lower the height or unlock the aspect ratio."
+    )
+
+
 def _make_grid(image, settings):
     """Returns (grid, candidate_count, flat_palette_or_None)."""
+    try:
+        return _make_grid_unchecked(image, settings)
+    except GridTooWide as exc:  # auto-crop trimmed a frame, and that made it wider
+        raise _too_wide(exc.cols) from None
+
+
+def _make_grid_unchecked(image, settings):
     if settings["width"] is None:
         if settings["crop_rect"] is not None:
             l, t, r, b = settings["crop_rect"]
@@ -552,10 +568,7 @@ def _make_grid(image, settings):
         else:
             est_cols, _ = compute_block_grid_size(image, settings["height"], None)
         if est_cols > MAX_WIDTH_BLOCKS:
-            raise SettingsError(
-                f"That build would be {est_cols} blocks wide (the limit is {MAX_WIDTH_BLOCKS}). "
-                "Lower the height or unlock the aspect ratio."
-            )
+            raise _too_wide(est_cols)
     color_map = settings["color_map"] if settings["mode"] == "plain" else "nearest"
     common = dict(
         dyes=settings["colors"],
@@ -563,7 +576,7 @@ def _make_grid(image, settings):
         edge_amount=settings["edge_amount"], blocks_wide=settings["width"],
         auto_crop=settings["auto_crop"],
         auto_align=settings["auto_align"], crop_offset=settings["crop_offset"],
-        crop_rect=settings["crop_rect"],
+        crop_rect=settings["crop_rect"], max_block_cols=MAX_WIDTH_BLOCKS,
         wood_faces=_shelf_faces(settings["woods"]) if settings["wood"] == MIXED_WOOD else None,
     )
     if settings["mode"] == "shape":
@@ -700,7 +713,7 @@ def _parse_settings(args) -> dict:
         vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
         if all(math.isfinite(v) for v in vals):
             l, t, r, b = (max(0.0, min(1.0, v)) for v in vals)
-            if r - l >= 0.01 and b - t >= 0.01:
+            if r - l >= 0.001 and b - t >= 0.001:  # one shelf of a 160-block build is 0.6%
                 crop_rect = (l, t, r, b)
     except (KeyError, TypeError, ValueError):
         pass
@@ -749,8 +762,9 @@ def _png_data_url(img: Image.Image) -> str:
 
 
 def _thumb_data_url(img: Image.Image) -> str:
+    # Only shown small, beside the build: quality 70 is plenty and about half the bytes of 85.
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
+    img.save(buf, format="JPEG", quality=70)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -877,6 +891,8 @@ def api_preview():
         max_error=441,
         crop_box=grid.crop_box,
         crop_slack=grid.crop_slack,
+        grid_box=grid.grid_box,
+        size_aspect=grid.size_aspect,
         woods_used=woods_used,
         exceeds_structure_limit=grid.block_cols > STRUCTURE_BLOCK_MAX_AXIS or grid.block_rows > STRUCTURE_BLOCK_MAX_AXIS,
     )

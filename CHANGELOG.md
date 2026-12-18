@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- With Lock ratio on, the width follows the height slider as it moves, instead of after the preview comes back.
+- Sliders and the crop window no longer ask for a preview while they're being dragged, unless they rest there for 0.75 s; letting go asks after 0.2 s (it was 0.12-0.35 s after every move).
+- With Auto-crop on, the crop window snaps to the build's shelves: it moves and resizes by whole shelves, and Height (and Width) change to the number of shelves inside it. The shelves keep their size, so a crop takes whole shelves off the build.
+- Auto-crop sizes the build after trimming the image's frame, so shelves are square. It used to work out the width first, which stretched the image sideways by however much frame was trimmed from the top and bottom.
+- Every upload is compressed in the browser first, as a JPEG at quality 0.8, PNG screenshots included: the image only ever becomes banners. A 0.8 MB screenshot goes up as about 70 KB. Images with transparent pixels, and animated ones, still go up as they are (an alpha channel that's fully opaque doesn't count). PNG text is kept as JPEG comments. The original-image thumbnail is lighter too (JPEG quality 70, was 85).
+
 ## 1.3.0 (2026-12-17)
 
 - Auto-align now also slides the banner grid by up to half a banner, to wherever the image's edges line up best with the banners. Text and logos were at the mercy of where the grid happened to fall: the same design, placed a few pixels differently, could get a clean letter or a smeared one (a stroke split across two banners). It tries offsets of -1/2, -1/4, 0 and +1/4 of a banner on each axis and keeps the one whose sharpest edges match best (in Shape-Matched mode by matching them, in the flat modes by how much detail falls inside banners). This adds about 0.2-0.4 s to a 128-block preview, once: the offset is reused while only the wood, layers or other settings that don't move the grid change.
