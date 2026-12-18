@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.4 (2026-12-18)
+
+- Rotate the crop: under the original image, the ↺ and ↻ buttons turn it 90° at a time, and the Straighten slider rotates it up to 45° either way (double-click resets it). The image turns under the crop window, which stays square, and a straightened image is cut to the largest rectangle with no empty corners. Cropping, Auto-crop, shelf snapping, Lock ratio and Auto-align all work in the turned image. A crop you've drawn turns with the image on a 90° turn. The server takes `turns` and `straighten` (degrees, clockwise) with previews and builds.
+
 ## 1.4.3 (2026-12-18)
 
 - Pattern Layers now defaults to 6 (was 1), in the web UI, the server and the CLI (`--layers`). Extra layers are only stacked where they bring a banner closer to the image, so simple areas still get plain banners; lower it for fewer dyes and loom steps.
