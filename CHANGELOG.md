@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Auto balance (was Auto color) is now on by default, in the web UI and the CLI (`--no-auto-balance` turns it off; `--auto-color` still works).
+- Match by eye is now called Prioritize hue (`--no-prioritize-hue` in the CLI turns it off; `--rgb-match` still works).
+
 ## 1.4.1 (2026-12-18)
 
 - Match by eye (on by default; `--rgb-match` in the CLI turns it off): colors are compared the way they look, so a wrong tint counts for more than a wrong brightness. Minecraft's dyes jump from light gray straight to white, and photographed whites (a dim beige, as cameras see them) often came out as pink, or pink mixed with white. On a photo of a white gym wall, pink went from 10% of the banners' colors to 1%. It applies to Shape-Matched mode, pattern layers included, and to each banner's color in Plain Banners and Closest Average (not Closest Average's extra layers). No slower: it's one fixed change of color space, so matching is as exact as before.

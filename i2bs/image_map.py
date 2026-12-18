@@ -220,7 +220,7 @@ def _phase_offsets(size: int, cells: int) -> list[int]:
     return sorted({round(f * cell) for f in _PHASE_FRACTIONS})
 
 
-# Perceptual matching: colors are compared in an orthonormal basis of lightness (the gray
+# Prioritize hue (perceptual matching): colors are compared in an orthonormal basis of lightness (the gray
 # axis) and two color-difference axes, with the color axes stretched by CHROMA_WEIGHT. A wrong
 # tint then costs more than the same RGB distance in brightness: Minecraft's dyes jump from
 # light gray (157) to white (250), and in plain RGB distance a photo's off-white (a dim
@@ -254,7 +254,7 @@ def _perceptual_bank(bank: ShapeBank) -> ShapeBank:
     return made
 
 
-# Auto color: the brightest fairly neutral part of a photo is taken to be white or gray in
+# Auto balance (auto_color): the brightest fairly neutral part of a photo is taken to be white or gray in
 # life, and the color cast that keeps it off neutral is taken out (each channel's gain kept
 # within these limits); then levels are stretched so the image runs from near black to white.
 _AUTO_COLOR_GAIN = (0.85, 1.18)

@@ -750,8 +750,8 @@ def _parse_settings(args) -> dict:
     layers = max(1, min(layers, MAX_LAYERS))
     auto_crop = str(args.get("auto_crop", "")).lower() in ("1", "true", "on")
     auto_align = str(args.get("auto_align", "")).lower() in ("1", "true", "on")
-    perceptual = str(args.get("perceptual", "1")).lower() in ("1", "true", "on")
-    auto_color = str(args.get("auto_color", "")).lower() in ("1", "true", "on")
+    perceptual = str(args.get("perceptual", "1")).lower() in ("1", "true", "on")  # Prioritize hue
+    auto_color = str(args.get("auto_color", "1")).lower() in ("1", "true", "on")  # Auto balance
     crop_rect = None
     try:
         vals = [float(args[k]) for k in ("crop_l", "crop_t", "crop_r", "crop_b")]
